@@ -1,0 +1,17 @@
+[package]
+name = "axon-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ultra-lean agentic harness core for 4B-8B NPU/edge SLMs + CerebroCortex 3-verb MCP"
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
