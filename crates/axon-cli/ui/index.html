@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Axon-RS ↯ Local NPU &amp; Cerebro SLM Console</title>
+  <style>
+    :root {
+      --bg: #090c10;
+      --panel: #10151d;
+      --panel-2: #151c27;
+      --border: #222d3d;
+      --text: #e5ecf4;
+      --muted: #8494a9;
+      --cyan: #38bdf8;
+      --emerald: #34d399;
+      --violet: #a78bfa;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: var(--sans); font-size: 14px;
+    }
+    .app {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      height: 100vh;
+      max-width: 1160px;
+      margin: 0 auto;
+      border-left: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      background: var(--bg);
+    }
+    header {
+      padding: 10px 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-family: var(--mono); font-weight: 700; font-size: 14px;
+      letter-spacing: 0.03em;
+    }
+    .brand .bolt { color: var(--cyan); font-size: 16px; }
+    .controls, .telemetry {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      font-family: var(--mono); font-size: 12px;
+    }
+    select, .pill, button {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    select:hover, .pill:hover, button:hover { border-color: var(--cyan); }
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--emerald); border-color: rgba(52, 211, 153, 0.35); }
+    .badge.hit { color: var(--cyan); border-color: rgba(56, 189, 248, 0.35); }
+    .badge.warn { color: var(--amber); border-color: rgba(251, 191, 36, 0.35); }
+
+    #feed {
+      overflow-y: auto;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .empty {
+      margin: auto;
+      text-align: center;
+      color: var(--muted);
+      max-width: 520px;
+      line-height: 1.6;
+      font-family: var(--mono);
+      font-size: 12.5px;
+    }
+    .msg {
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      line-height: 1.55;
+    }
+    .msg.user {
+      background: #111b27;
+      border-color: rgba(56, 189, 248, 0.3);
+      align-self: flex-end;
+      min-width: 45%;
+      max-width: 88%;
+    }
+    .msg-head {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .msg.user .msg-head { color: var(--cyan); }
+    .msg-body { white-space: pre-wrap; word-break: break-word; }
+    .msg-body pre {
+      position: relative;
+      background: #07090d;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      margin: 8px 0;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 6px; right: 6px;
+      font-size: 10.5px;
+      padding: 2px 7px;
+      opacity: 0.8;
+    }
+    details.think, details.tool-card {
+      background: #0c1017;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      margin-bottom: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    details.think summary { color: var(--violet); cursor: pointer; user-select: none; }
+    details.tool-card summary { color: var(--emerald); cursor: pointer; user-select: none; }
+    details.tool-card.err summary { color: var(--rose); }
+    .think-body, .tool-body {
+      margin-top: 8px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 280px;
+      overflow-y: auto;
+    }
+    .approval-card {
+      background: rgba(251, 191, 36, 0.08);
+      border: 1px solid var(--amber);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .approval-actions { display: flex; gap: 8px; }
+    .btn-approve { border-color: var(--emerald); color: var(--emerald); }
+    .btn-deny { border-color: var(--rose); color: var(--rose); }
+
+    footer {
+      padding: 12px 16px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      display: flex;
+      gap: 10px;
+      align-items: flex-end;
+    }
+    textarea {
+      flex: 1;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 13px;
+      resize: none;
+      min-height: 44px;
+      max-height: 160px;
+      outline: none;
+    }
+    textarea:focus { border-color: var(--cyan); }
+    .send-btn {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: var(--cyan);
+      color: var(--cyan);
+      font-weight: 600;
+      padding: 10px 16px;
+      height: 44px;
+    }
+    .send-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <span class="bolt">↯</span>
+        <span>AXON-RS</span>
+        <span id="cerebro-badge" class="badge">cerebro:…</span>
+        <span id="budget-badge" class="badge">~0 tok prefix</span>
+      </div>
+      <div class="controls">
+        <select id="model-select" title="Switch local SLM preset"></select>
+        <button id="effort-btn" class="pill" title="Cycle reasoning_effort (coupled sampling)">effort: none</button>
+        <button id="gate-btn" class="pill" title="Cycle tool approval gate">gate: auto_safe</button>
+        <button id="clear-btn" class="pill" title="Clear conversation (keeps prefix cache)">clear</button>
+      </div>
+      <div class="telemetry">
+        <span id="tps-badge" class="badge">pp: — · tg: —</span>
+        <span id="cache-badge" class="badge">cache: —</span>
+        <span id="kv-badge" class="badge">kv: —</span>
+      </div>
+    </header>
+
+    <main id="feed">
+      <div id="empty-hint" class="empty">
+        <div><strong>Axon-RS ↯ Ultra-Lean Edge SLM + CerebroCortex Harness</strong></div>
+        <div style="margin-top:6px;">7 tools (~650-token prefix): <code>read_file</code> · <code>write_file</code> · <code>edit_file</code> · <code>bash</code> · <code>cerebro_ask</code> · <code>cerebro_save</code> · <code>cerebro_act</code></div>
+      </div>
+    </main>
+
+    <footer>
+      <textarea id="prompt" rows="1" placeholder="Ask Axon to inspect files, run commands, or query CerebroCortex… (Enter to send, Shift+Enter newline)"></textarea>
+      <button id="send-btn" class="send-btn">Send ↯</button>
+    </footer>
+  </div>
+
+  <script>
+    const EFFORTS = ["none", "low", "medium", "high"];
+    const GATES = ["auto_safe", "ask", "yolo"];
+    let appState = null;
+    let streaming = false;
+
+    const feed = document.getElementById("feed");
+    const promptEl = document.getElementById("prompt");
+    const sendBtn = document.getElementById("send-btn");
+    const modelSelect = document.getElementById("model-select");
+    const effortBtn = document.getElementById("effort-btn");
+    const gateBtn = document.getElementById("gate-btn");
+    const clearBtn = document.getElementById("clear-btn");
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function renderFormattedText(raw) {
+      const parts = String(raw ?? "").split(/```([\s\S]*?)```/g);
+      let html = "";
+      for (let i = 0; i < parts.length; i++) {
+        if (i % 2 === 0) {
+          html += esc(parts[i]);
+        } else {
+          let block = parts[i];
+          const firstNl = block.indexOf("\n");
+          if (firstNl !== -1 && firstNl < 24 && !block.slice(0, firstNl).includes(" ")) {
+            block = block.slice(firstNl + 1);
+          }
+          const encoded = encodeURIComponent(block);
+          html += `<pre><button class="copy-btn" onclick="copyCode(this, '${encoded}')">Copy</button><code>${esc(block)}</code></pre>`;
+        }
+      }
+      return html;
+    }
+
+    window.copyCode = (btn, encoded) => {
+      navigator.clipboard.writeText(decodeURIComponent(encoded));
+      btn.textContent = "Copied ✓";
+      setTimeout(() => (btn.textContent = "Copy"), 1400);
+    };
+
+    function updateTelemetry(t) {
+      if (!t) return;
+      const pp = t.prefill_tps ? `${t.prefill_tps.toFixed(1)} t/s` : "—";
+      const tg = t.decode_tps ? `${t.decode_tps.toFixed(1)} t/s` : "—";
+      document.getElementById("tps-badge").textContent = `pp: ${pp} · tg: ${tg} (${t.ttft_ms}ms ttft)`;
+      const cacheBadge = document.getElementById("cache-badge");
+      const lookup = t.prefix_cache_lookup || (t.cached_tokens > 0 ? "hit" : "—");
+      cacheBadge.textContent = `cache: ${lookup.toUpperCase()}`;
+      cacheBadge.className = "badge " + (lookup !== "miss" && lookup !== "—" ? "hit" : "");
+      const kvBadge = document.getElementById("kv-badge");
+      if (typeof t.kv_occupancy_pct === "number") {
+        kvBadge.textContent = `kv: ${t.kv_occupancy_pct.toFixed(2)}%`;
+      }
+    }
+
+    function syncHeader(st) {
+      appState = st;
+      const cb = document.getElementById("cerebro-badge");
+      if (st.cerebro_status?.state === "connected") {
+        cb.textContent = `cerebro: ${st.cerebro_status.tools.length}-verb OK`;
+        cb.className = "badge ok";
+      } else {
+        cb.textContent = `cerebro: ${st.cerebro_status?.state || "off"}`;
+        cb.className = "badge warn";
+      }
+      document.getElementById("budget-badge").textContent = `~${st.prompt_budget_est_tokens} tok prefix (${st.tool_names.length} tools)`;
+      effortBtn.textContent = `effort: ${st.reasoning_effort}`;
+      gateBtn.textContent = `gate: ${st.approval_mode}`;
+
+      modelSelect.innerHTML = "";
+      let matched = false;
+      for (const p of st.presets || []) {
+        const opt = document.createElement("option");
+        opt.value = p.alias;
+        opt.textContent = `${p.alias} (${p.model})`;
+        if (p.model === st.model && p.endpoint_url === st.endpoint_url) {
+          opt.selected = true;
+          matched = true;
+        }
+        modelSelect.appendChild(opt);
+      }
+      if (!matched) {
+        const opt = document.createElement("option");
+        opt.value = st.model;
+        opt.textContent = st.model;
+        opt.selected = true;
+        modelSelect.appendChild(opt);
+      }
+      if (st.last_telemetry) updateTelemetry(st.last_telemetry);
+    }
+
+    function rebuildTranscript(items) {
+      feed.innerHTML = "";
+      if (!items || items.length === 0) {
+        feed.innerHTML = `<div id="empty-hint" class="empty">
+          <div><strong>Axon-RS ↯ Ultra-Lean Edge SLM + CerebroCortex Harness</strong></div>
+          <div style="margin-top:6px;">Workspace: <code>${esc(appState?.workspace_root || "")}</code></div>
+        </div>`;
+        return;
+      }
+      for (const item of items) {
+        if (item.kind === "user") {
+          appendUserBubble(item.text);
+        } else if (item.kind === "assistant") {
+          const card = createAssistantBubble();
+          if (item.thinking) card.setThink(item.thinking);
+          if (item.text) card.setText(item.text);
+          if (item.telemetry) card.setMeta(item.telemetry);
+        } else if (item.kind === "tool") {
+          appendToolCard(item.name, item.arguments_json, item.output, item.is_error, item.duration_ms);
+        } else if (item.kind === "notice") {
+          appendNotice(item.text, item.is_error);
+        }
+      }
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function clearEmptyHint() {
+      const el = document.getElementById("empty-hint");
+      if (el) el.remove();
+    }
+
+    function appendUserBubble(text) {
+      clearEmptyHint();
+      const div = document.createElement("div");
+      div.className = "msg user";
+      div.innerHTML = `<div class="msg-head"><span>▸ YOU</span></div><div class="msg-body">${esc(text)}</div>`;
+      feed.appendChild(div);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function createAssistantBubble() {
+      clearEmptyHint();
+      const wrap = document.createElement("div");
+      wrap.className = "msg assistant";
+      wrap.innerHTML = `
+        <div class="msg-head"><span>↯ AXON</span><span class="meta"></span></div>
+        <details class="think" style="display:none"><summary>▾ reasoning</summary><div class="think-body"></div></details>
+        <div class="msg-body"></div>
+      `;
+      feed.appendChild(wrap);
+      const thinkDetails = wrap.querySelector("details.think");
+      const thinkSummary = thinkDetails.querySelector("summary");
+      const thinkBody = wrap.querySelector(".think-body");
+      const msgBody = wrap.querySelector(".msg-body");
+      const metaEl = wrap.querySelector(".meta");
+      let thinkBuf = "";
+      let textBuf = "";
+      return {
+        addThink(delta) {
+          thinkBuf += delta;
+          thinkDetails.style.display = "block";
+          const words = thinkBuf.trim().split(/\s+/).filter(Boolean).length;
+          thinkSummary.textContent = `▸ think (${words} words)`;
+          thinkBody.textContent = thinkBuf;
+          feed.scrollTop = feed.scrollHeight;
+        },
+        setThink(full) {
+          thinkBuf = full;
+          thinkDetails.style.display = "block";
+          const words = thinkBuf.trim().split(/\s+/).filter(Boolean).length;
+          thinkSummary.textContent = `▸ think (${words} words)`;
+          thinkBody.textContent = thinkBuf;
+        },
+        addText(delta) {
+          textBuf += delta;
+          msgBody.innerHTML = renderFormattedText(textBuf);
+          feed.scrollTop = feed.scrollHeight;
+        },
+        setText(full) {
+          textBuf = full;
+          msgBody.innerHTML = renderFormattedText(textBuf);
+        },
+        setMeta(t) {
+          const tg = t.decode_tps ? `${t.decode_tps.toFixed(1)} tok/s` : "";
+          metaEl.textContent = `${t.model} · ${t.completion_tokens} tok ${tg ? "· " + tg : ""}`;
+        },
+        removeIfEmpty() {
+          if (!thinkBuf && !textBuf) wrap.remove();
+        }
+      };
+    }
+
+    function appendToolCard(name, argsJson, output, isErr, ms) {
+      clearEmptyHint();
+      const det = document.createElement("details");
+      det.className = "tool-card" + (isErr ? " err" : "");
+      const icon = isErr ? "✗" : "✓";
+      det.innerHTML = `
+        <summary>${icon} tool: ${esc(name)}(${esc(String(argsJson || "").slice(0, 90))}) · ${ms ?? 0}ms</summary>
+        <div class="tool-body">args: ${esc(argsJson)}\n\n${esc(output)}</div>
+      `;
+      feed.appendChild(det);
+      feed.scrollTop = feed.scrollHeight;
+      return det;
+    }
+
+    function appendApprovalCard(appr) {
+      const card = document.createElement("div");
+      card.className = "approval-card";
+      card.id = `appr-${appr.approval_id}`;
+      card.innerHTML = `
+        <div><strong>! Approval Required (${esc(appr.tool_name)}):</strong> ${esc(appr.summary)}</div>
+        <div class="approval-actions">
+          <button class="btn-approve" data-d="approve">Approve</button>
+          <button class="btn-approve" data-d="approve_and_auto_safe">Approve &amp; AutoSafe</button>
+          <button class="btn-deny" data-d="deny">Deny</button>
+        </div>
+      `;
+      card.querySelectorAll("button").forEach(btn => {
+        btn.onclick = async () => {
+          const decision = btn.getAttribute("data-d");
+          await fetch("/api/approve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ approval_id: appr.approval_id, decision })
+          });
+          card.remove();
+        };
+      });
+      feed.appendChild(card);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function appendNotice(text, isErr) {
+      const div = document.createElement("div");
+      div.className = "msg";
+      div.style.borderColor = isErr ? "var(--rose)" : "var(--border)";
+      div.innerHTML = `<div class="msg-body" style="font-family:var(--mono);font-size:12px;color:${isErr ? 'var(--rose)' : 'var(--muted)'}">${esc(text)}</div>`;
+      feed.appendChild(div);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    async function loadState() {
+      const r = await fetch("/api/state");
+      const st = await r.json();
+      syncHeader(st);
+      rebuildTranscript(st.transcript);
+      if (st.pending_approval) appendApprovalCard(st.pending_approval);
+    }
+
+    async function updateConfig(patch) {
+      const r = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch)
+      });
+      if (r.ok) syncHeader(await r.json());
+    }
+
+    modelSelect.onchange = () => updateConfig({ preset: modelSelect.value });
+    effortBtn.onclick = () => {
+      const idx = EFFORTS.indexOf(appState?.reasoning_effort || "none");
+      updateConfig({ reasoning_effort: EFFORTS[(idx + 1) % EFFORTS.length] });
+    };
+    gateBtn.onclick = () => {
+      const idx = GATES.indexOf(appState?.approval_mode || "auto_safe");
+      updateConfig({ approval_mode: GATES[(idx + 1) % GATES.length] });
+    };
+    clearBtn.onclick = async () => {
+      if (streaming) return;
+      const r = await fetch("/api/clear", { method: "POST" });
+      if (r.ok) {
+        const st = await r.json();
+        syncHeader(st);
+        rebuildTranscript(st.transcript);
+      }
+    };
+
+    async function sendPrompt() {
+      const message = promptEl.value.trim();
+      if (!message || streaming) return;
+      streaming = true;
+      sendBtn.disabled = true;
+      promptEl.value = "";
+      appendUserBubble(message);
+
+      let activeBubble = createAssistantBubble();
+      const pendingTools = new Map();
+
+      try {
+        const resp = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message })
+        });
+        if (!resp.ok) {
+          appendNotice(`HTTP ${resp.status}: ${await resp.text()}`, true);
+          activeBubble.removeIfEmpty();
+          return;
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf("\n\n")) !== -1) {
+            const block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            for (const line of block.split("\n")) {
+              if (!line.startsWith("data:")) continue;
+              const ev = JSON.parse(line.slice(5).trim());
+              if (ev.type === "think_delta") {
+                if (!activeBubble) activeBubble = createAssistantBubble();
+                activeBubble.addThink(ev.text);
+              } else if (ev.type === "text_delta") {
+                if (!activeBubble) activeBubble = createAssistantBubble();
+                activeBubble.addText(ev.text);
+              } else if (ev.type === "turn_telemetry") {
+                updateTelemetry(ev.telemetry);
+                if (activeBubble) activeBubble.setMeta(ev.telemetry);
+              } else if (ev.type === "tool_call_requested") {
+                if (activeBubble) { activeBubble.removeIfEmpty(); activeBubble = null; }
+                pendingTools.set(ev.call_id, ev.arguments_json);
+              } else if (ev.type === "approval_required") {
+                appendApprovalCard(ev.approval);
+              } else if (ev.type === "tool_call_completed") {
+                const args = pendingTools.get(ev.call_id) || "";
+                appendToolCard(ev.name, args, ev.full_output, ev.is_error, ev.duration_ms);
+              } else if (ev.type === "error") {
+                if (activeBubble) { activeBubble.removeIfEmpty(); activeBubble = null; }
+                appendNotice(ev.message, true);
+              }
+            }
+          }
+        }
+        if (activeBubble) activeBubble.removeIfEmpty();
+      } catch (err) {
+        appendNotice(`Stream error: ${err}`, true);
+      } finally {
+        streaming = false;
+        sendBtn.disabled = false;
+        promptEl.focus();
+      }
+    }
+
+    sendBtn.onclick = sendPrompt;
+    promptEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendPrompt();
+      }
+    });
+
+    loadState();
+  </script>
+</body>
+</html>
