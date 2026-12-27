@@ -134,6 +134,7 @@ impl TurnTelemetry {
 pub enum StreamDelta {
     Think(String),
     Text(String),
+    ToolDrafting { name: String, bytes: usize },
 }
 
 /// Completed assistant response assembled from SSE or JSON response.
@@ -201,6 +202,7 @@ impl LlmClient {
             "messages": messages,
             "temperature": sampling.temperature,
             "top_p": sampling.top_p,
+            "presence_penalty": sampling.presence_penalty,
             "max_tokens": sampling.max_tokens,
             "reasoning_effort": sampling.reasoning_effort.as_str(),
             "stream": true,
@@ -401,11 +403,25 @@ impl SseAssembler {
                             entry.id = id.to_string();
                         }
                         if let Some(func) = tc.get("function") {
-                            if let Some(name) = func.get("name").and_then(Value::as_str) {
+                            let mut announce = false;
+                            if let Some(name) = func.get("name").and_then(Value::as_str)
+                                && !name.is_empty()
+                            {
                                 entry.name.push_str(name);
+                                announce = true;
                             }
                             if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                let prev_bucket = entry.arguments.len() / 256;
                                 entry.arguments.push_str(args);
+                                if entry.arguments.len() / 256 != prev_bucket {
+                                    announce = true;
+                                }
+                            }
+                            if announce && !entry.name.is_empty() {
+                                on_delta(StreamDelta::ToolDrafting {
+                                    name: entry.name.clone(),
+                                    bytes: entry.arguments.len(),
+                                });
                             }
                         }
                     }

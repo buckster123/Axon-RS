@@ -85,12 +85,12 @@ Rules:
 pub enum ReasoningEffort { None, Low, Medium, High }
 ```
 
-| `ReasoningEffort` | Wire `reasoning_effort` | Default `temperature` | Default `top_p` | Default `max_tokens` | Rationale |
-|---|---|---|---|---|---|
-| `None` | `"none"` | `0.0` | `1.0` | `2048` | Deterministic `22–66 tok/s` direct code & MCP tool calls |
-| `Low` | `"low"` | `0.6` | `0.95` | `4096` | Light `<think>` without greedy repetition loops |
-| `Medium` | `"medium"` | `0.6` | `0.95` | `4096` | Balanced `<think>` + answer headroom |
-| `High` | `"high"` | `0.6` | `0.95` | `6144` | Deep multi-constraint reasoning headroom |
+| `ReasoningEffort` | Wire `reasoning_effort` | Default `temperature` | Default `top_p` | `presence_penalty` | Default `max_tokens` | Rationale |
+|---|---|---|---|---|---|---|
+| `None` | `"none"` | `0.2` | `0.95` | `0.15` | `8192` | Fast `22–66 tok/s` tool calls & full single-file gens without greedy `<div>` repetition loops |
+| `Low` | `"low"` | `0.6` | `0.95` | `0.15` | `12288` | Light `<think>` + full single-file output headroom |
+| `Medium` | `"medium"` | `0.6` | `0.95` | `0.15` | `16384` | Balanced `<think>` + large file headroom |
+| `High` | `"high"` | `0.6` | `0.95` | `0.15` | `24576` | Deep multi-constraint reasoning headroom on 64K ctx |
 
 ---
 

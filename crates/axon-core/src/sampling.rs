@@ -78,11 +78,18 @@ pub struct SamplingParams {
     pub reasoning_effort: ReasoningEffort,
     pub temperature: f32,
     pub top_p: f32,
+    pub presence_penalty: f32,
     pub max_tokens: u32,
 }
 
 impl SamplingParams {
-    /// Compute SLM-safe sampling defaults for `effort`, honoring optional explicit overrides.
+    /// Compute SLM-safe 64K-context sampling defaults for `effort`, honoring optional explicit overrides.
+    ///
+    /// - `None`: slight entropy (`temp = 0.2, top_p = 0.95, presence_penalty = 0.15`) prevents greedy
+    ///   open-ended HTML/CSS div repetition loops while keeping tool calls sharp, with `8,192` output
+    ///   tokens so full single-file web apps/modules complete without mid-tag truncation.
+    /// - `Low..High`: `temp = 0.6, top_p = 0.95, presence_penalty = 0.15` prevents greedy `<think>`
+    ///   borrow-checker spirals, with `12,288..24,576` tokens covering both `<think>` and large files.
     pub fn for_effort(
         effort: ReasoningEffort,
         temperature_override: Option<f32>,
@@ -90,15 +97,16 @@ impl SamplingParams {
         max_tokens_override: Option<u32>,
     ) -> Self {
         let (default_temp, default_top_p, default_max) = match effort {
-            ReasoningEffort::None => (0.0, 1.0, 2048),
-            ReasoningEffort::Low => (0.6, 0.95, 4096),
-            ReasoningEffort::Medium => (0.6, 0.95, 4096),
-            ReasoningEffort::High => (0.6, 0.95, 6144),
+            ReasoningEffort::None => (0.2, 0.95, 8192),
+            ReasoningEffort::Low => (0.6, 0.95, 12288),
+            ReasoningEffort::Medium => (0.6, 0.95, 16384),
+            ReasoningEffort::High => (0.6, 0.95, 24576),
         };
         Self {
             reasoning_effort: effort,
             temperature: temperature_override.unwrap_or(default_temp),
             top_p: top_p_override.unwrap_or(default_top_p),
+            presence_penalty: 0.15,
             max_tokens: max_tokens_override.unwrap_or(default_max),
         }
     }
@@ -111,17 +119,21 @@ mod tests {
     #[test]
     fn effort_couples_expected_slm_sampling_defaults() {
         let none = SamplingParams::for_effort(ReasoningEffort::None, None, None, None);
-        assert_eq!(none.temperature, 0.0);
-        assert_eq!(none.top_p, 1.0);
-        assert_eq!(none.max_tokens, 2048);
+        assert!((none.temperature - 0.2).abs() < 1e-6);
+        assert!((none.top_p - 0.95).abs() < 1e-6);
+        assert!((none.presence_penalty - 0.15).abs() < 1e-6);
+        assert_eq!(none.max_tokens, 8192);
 
         let low = SamplingParams::for_effort(ReasoningEffort::Low, None, None, None);
         assert!((low.temperature - 0.6).abs() < 1e-6);
         assert!((low.top_p - 0.95).abs() < 1e-6);
-        assert_eq!(low.max_tokens, 4096);
+        assert_eq!(low.max_tokens, 12288);
+
+        let med = SamplingParams::for_effort(ReasoningEffort::Medium, None, None, None);
+        assert_eq!(med.max_tokens, 16384);
 
         let high = SamplingParams::for_effort(ReasoningEffort::High, None, None, None);
-        assert_eq!(high.max_tokens, 6144);
+        assert_eq!(high.max_tokens, 24576);
     }
 
     #[test]

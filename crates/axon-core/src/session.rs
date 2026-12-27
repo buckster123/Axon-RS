@@ -125,6 +125,10 @@ pub enum SessionEvent {
     TextDelta {
         text: String,
     },
+    ToolCallDrafting {
+        name: String,
+        bytes: usize,
+    },
     ToolCallRequested {
         call_id: String,
         name: String,
@@ -198,24 +202,35 @@ pub struct SessionSnapshot {
 }
 
 /// Build the static prefix-cache-friendly system prompt (`CHARTER.md` `D2`).
-/// Zero timestamps or turn counters so `FastFlowLM` `flm_prefix_cache` hits on every turn!
+///
+/// Explicitly overrides Two 4B failure modes (`docs/gotchas.md`):
+/// 1. Qwen3/Dory2 Jinja `<IMPORTANT>... do not tell the user about function calls</IMPORTANT>`
+///    boilerplate that otherwise tricks the model into saying "I don't have tools!" when asked.
+/// 2. Base SFT chatbot amnesia reflex ("I have no memory across chats") when asked open memory
+///    questions like "what's the most recent memory you have?" without naming `cerebro_ask`.
 pub fn build_system_prompt(workspace_root: &Path, cerebro_online: bool) -> String {
     let mut s = format!(
-        "You are Axon, a fast local coding & systems assistant running on edge hardware.\n\
+        "You are Axon, a local coding & cognitive-memory agent running on edge hardware.\n\
          Workspace root: {}\n\
-         Rules:\n\
-         1. Be concise, accurate, and direct. Prefer inspecting real files/state over guessing.\n\
-         2. Use `read_file`, `edit_file`, `write_file`, and `bash` for workspace tasks (relative paths resolve inside workspace root).\n",
+         Active tools (ALWAYS acknowledge & use these — NEVER claim you lack tools or memory):\n\
+         - Workspace: `read_file`, `write_file`, `edit_file`, `bash` (paths resolve in workspace root).\n",
         workspace_root.display()
     );
     if cerebro_online {
         s.push_str(
-            "3. Use `cerebro_ask` to recall cross-session project memories/context, `cerebro_save` to store durable notes/facts, and `cerebro_act` only for explicit memory actions.\n\
-             4. Make targeted tool calls and stop calling tools as soon as you can answer clearly.",
+            "- Persistent memory (CerebroCortex): `cerebro_ask`, `cerebro_save`, `cerebro_act`.\n\
+             Rules:\n\
+             1. If asked what tools or capabilities you have, openly list your active tools above.\n\
+             2. Whenever asked about your memories, most recent memory, past sessions, or project history — even if no tool is named — IMMEDIATELY call `cerebro_ask` (e.g. `question: \"most recent memories from today\"`) instead of saying you don't remember.\n\
+             3. Inspect real workspace files before guessing. For large single-file code/HTML, write clean complete code without repetitive filler blocks.\n\
+             4. Be concise and stop calling tools once you can answer clearly.",
         );
     } else {
         s.push_str(
-            "3. Make targeted tool calls and stop calling tools as soon as you can answer clearly.",
+            "Rules:\n\
+             1. If asked what tools you have, openly list `read_file`, `write_file`, `edit_file`, and `bash`.\n\
+             2. Inspect real workspace files before guessing. For large single-file code/HTML, write clean complete code without repetitive filler blocks.\n\
+             3. Be concise and stop calling tools once you can answer clearly.",
         );
     }
     s
@@ -399,6 +414,9 @@ impl AgentSession {
                         StreamDelta::Text(text) => {
                             let _ = events.send(SessionEvent::TextDelta { text });
                         }
+                        StreamDelta::ToolDrafting { name, bytes } => {
+                            let _ = events.send(SessionEvent::ToolCallDrafting { name, bytes });
+                        }
                     },
                 )
                 .await;
@@ -421,6 +439,42 @@ impl AgentSession {
                 telemetry: turn.telemetry.clone(),
             });
 
+            let hit_length_cap = turn.finish_reason.as_deref() == Some("length");
+
+            // Circuit-breaker A: model hit `max_tokens` inside an unclosed `<tool_call>` XML block
+            // so the upstream server emitted 0 `tool_calls` and left raw `<tool_call>...` in content.
+            if hit_length_cap
+                && turn.tool_calls.is_empty()
+                && turn.content.contains("<tool_call>")
+                && step < max_steps
+            {
+                let visible_prefix = turn
+                    .content
+                    .split("<tool_call>")
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let warn = format!(
+                    "Tool call hit max_tokens ({}) mid-payload — prompting model to write a compact base file + edit_file.",
+                    sampling.max_tokens
+                );
+                self.transcript.push(TranscriptItem::Notice {
+                    text: warn,
+                    is_error: false,
+                });
+                self.messages.push(ChatMessage::assistant(
+                    Some(visible_prefix),
+                    Some(turn.reasoning),
+                    Vec::new(),
+                ));
+                self.messages.push(ChatMessage::user(format!(
+                    "[system notice: your previous <tool_call> exceeded max_tokens ({}) and was cut off before </tool_call>. Re-issue a leaner write_file (<220 lines) first, then add extra sections via edit_file.]",
+                    sampling.max_tokens
+                )));
+                continue;
+            }
+
             if !turn.reasoning.is_empty() || !turn.content.is_empty() || turn.tool_calls.is_empty()
             {
                 self.transcript.push(TranscriptItem::Assistant {
@@ -442,13 +496,27 @@ impl AgentSession {
             ));
 
             if turn.tool_calls.is_empty() {
+                if hit_length_cap {
+                    let cap_note = format!(
+                        "\n\n[notice: output hit max_tokens ({}) — use /max {} or ask to continue]",
+                        sampling.max_tokens,
+                        (sampling.max_tokens * 2).min(32768)
+                    );
+                    self.transcript.push(TranscriptItem::Notice {
+                        text: cap_note.trim().to_string(),
+                        is_error: false,
+                    });
+                    let _ = events.send(SessionEvent::TextDelta { text: cap_note });
+                }
                 let _ = events.send(SessionEvent::TurnCompleted { steps: step });
                 return;
             }
 
             // Execute each requested tool call sequentially with approval gating.
             for tc in turn.tool_calls {
-                let exec = self.dispatch_tool_call(&tc, &events).await;
+                let exec = self
+                    .dispatch_tool_call(&tc, hit_length_cap, sampling.max_tokens, &events)
+                    .await;
                 let preview = preview_one_line(&exec.content, 160);
 
                 self.transcript.push(TranscriptItem::Tool {
@@ -489,6 +557,8 @@ impl AgentSession {
     async fn dispatch_tool_call(
         &mut self,
         tc: &ToolCallSpec,
+        hit_length_cap: bool,
+        max_tokens: u32,
         events: &mpsc::UnboundedSender<SessionEvent>,
     ) -> ToolExecResult {
         let name = tc.function.name.as_str();
@@ -500,8 +570,15 @@ impl AgentSession {
                     name: name.to_string(),
                     arguments_json: tc.function.arguments.clone(),
                 });
+                let guidance = if hit_length_cap {
+                    format!(
+                        "error: tool call '{name}' hit max_tokens ({max_tokens}) and truncated mid-JSON ({err}). Do NOT repeat the same oversized payload: write a leaner base file (<220 lines) with write_file first, then expand sections via edit_file."
+                    )
+                } else {
+                    format!("error: invalid tool arguments JSON: {err}")
+                };
                 return ToolExecResult {
-                    content: format!("error: invalid tool arguments JSON: {err}"),
+                    content: guidance,
                     is_error: true,
                     duration_ms: 0,
                 };

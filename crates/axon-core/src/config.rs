@@ -262,6 +262,18 @@ impl AxonConfig {
         {
             self.bash_timeout_secs = n;
         }
+        if let Ok(v) = env::var("AXON_MAX_TOKENS")
+            && let Ok(n) = v.trim().parse::<u32>()
+            && n >= 128
+        {
+            self.max_tokens_override = Some(n);
+        }
+        if let Ok(v) = env::var("AXON_TEMPERATURE")
+            && let Ok(t) = v.trim().parse::<f32>()
+            && (0.0..=2.0).contains(&t)
+        {
+            self.temperature_override = Some(t);
+        }
         Ok(())
     }
 

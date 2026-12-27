@@ -334,13 +334,13 @@ pub fn compact_mcp_tool_for_slm(raw: &Value) -> Option<ToolSchema> {
     let raw_desc = raw.get("description").and_then(Value::as_str).unwrap_or("");
     let description = match name.as_str() {
         "cerebro_ask" => {
-            "Query CerebroCortex long-term memory, intentions, episodes, and stats.".to_string()
+            "Search or recall YOUR persistent cross-session memory (recent memories, sessions, facts, todos, stats). Call whenever asked what you remember.".to_string()
         }
         "cerebro_save" => {
-            "Save a durable memory, fact, procedure, or 'todo: ...' intention.".to_string()
+            "Save a durable memory, fact, preference, or 'todo: ...' intention in persistent memory.".to_string()
         }
         "cerebro_act" => {
-            "Run explicit CerebroCortex memory actions (link, episode, resolve, dream).".to_string()
+            "Run explicit memory actions (link, episode, resolve, dream).".to_string()
         }
         _ => crate::tools::preview_one_line(raw_desc, 110),
     };
