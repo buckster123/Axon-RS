@@ -429,6 +429,9 @@
           const tg = t.decode_tps ? `${t.decode_tps.toFixed(1)} tok/s` : "";
           metaEl.textContent = `${t.model} · ${t.completion_tokens} tok ${tg ? "· " + tg : ""}`;
         },
+        setDraftStatus(label) {
+          metaEl.textContent = label;
+        },
         removeIfEmpty() {
           if (!thinkBuf && !textBuf) wrap.remove();
         }
@@ -563,6 +566,9 @@
               } else if (ev.type === "text_delta") {
                 if (!activeBubble) activeBubble = createAssistantBubble();
                 activeBubble.addText(ev.text);
+              } else if (ev.type === "tool_call_drafting") {
+                if (!activeBubble) activeBubble = createAssistantBubble();
+                activeBubble.setDraftStatus(`● drafting ${ev.name}… ${(ev.bytes / 1024).toFixed(1)} KB`);
               } else if (ev.type === "turn_telemetry") {
                 updateTelemetry(ev.telemetry);
                 if (activeBubble) activeBubble.setMeta(ev.telemetry);

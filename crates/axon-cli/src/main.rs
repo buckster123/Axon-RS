@@ -36,6 +36,14 @@ struct Cli {
     #[arg(short, long, global = true)]
     approval: Option<String>,
 
+    /// Override per-turn `max_tokens` output budget (defaults: 8192..24576 by effort).
+    #[arg(long, global = true)]
+    max_tokens: Option<u32>,
+
+    /// Override sampling `temperature` (0.0..2.0).
+    #[arg(long, global = true)]
+    temp: Option<f32>,
+
     /// Workspace root directory confining file & shell tools.
     #[arg(short = 'C', long, global = true)]
     workspace: Option<PathBuf>,
@@ -108,6 +116,12 @@ async fn main() -> Result<()> {
     }
     if let Some(ref app) = cli.approval {
         cfg.approval_mode = app.parse::<ApprovalMode>().map_err(anyhow::Error::msg)?;
+    }
+    if let Some(mt) = cli.max_tokens {
+        cfg.max_tokens_override = Some(mt.max(128));
+    }
+    if let Some(t) = cli.temp {
+        cfg.temperature_override = Some(t.clamp(0.0, 2.0));
     }
     if let Some(ws) = cli.workspace {
         cfg.workspace_root = ws;
@@ -203,6 +217,19 @@ async fn run_oneshot_cli(session: &mut AgentSession, prompt: &str) -> Result<()>
                     let _ = io::stdout().flush();
                     printed_text = true;
                 }
+                SessionEvent::ToolCallDrafting { name, bytes } => {
+                    if in_think {
+                        eprintln!("\x1b[0m");
+                        in_think = false;
+                    }
+                    if bytes >= 256 {
+                        eprint!(
+                            "\r\x1b[2m  … drafting {name} ({:.1} KB)\x1b[0m   ",
+                            bytes as f64 / 1024.0
+                        );
+                        let _ = io::stderr().flush();
+                    }
+                }
                 SessionEvent::ToolCallRequested {
                     name,
                     arguments_json,
@@ -216,7 +243,11 @@ async fn run_oneshot_cli(session: &mut AgentSession, prompt: &str) -> Result<()>
                         println!();
                         printed_text = false;
                     }
-                    eprintln!("\x1b[36m  ▸ tool: {name}({arguments_json})\x1b[0m");
+                    eprint!("\r");
+                    eprintln!(
+                        "\x1b[36m  ▸ tool: {name}({})\x1b[0m",
+                        axon_core::tools::preview_one_line(&arguments_json, 110)
+                    );
                 }
                 SessionEvent::ApprovalRequired { approval } => {
                     if !is_tty {

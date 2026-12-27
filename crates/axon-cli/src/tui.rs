@@ -92,6 +92,10 @@ impl TuiViewState {
             SessionEvent::TextDelta { text } => {
                 self.live_text.push_str(&text);
             }
+            SessionEvent::ToolCallDrafting { name, bytes } => {
+                self.active_tool =
+                    Some(format!("drafting {name}… {:.1} KB", bytes as f64 / 1024.0));
+            }
             SessionEvent::ToolCallRequested {
                 name,
                 arguments_json,
@@ -172,6 +176,8 @@ enum SlashAction {
     SetEffort(ReasoningEffort),
     CycleGate,
     SetGate(ApprovalMode),
+    SetMaxTokens(Option<u32>),
+    SetTemp(Option<f32>),
     Clear,
 }
 
@@ -300,6 +306,22 @@ pub async fn run_interactive_tui(mut session: AgentSession) -> Result<()> {
                         }
                         SlashAction::SetGate(g) => {
                             session.config_mut().approval_mode = g;
+                        }
+                        SlashAction::SetMaxTokens(mt) => {
+                            session.config_mut().max_tokens_override = mt;
+                            let active = session.config().sampling_params().max_tokens;
+                            let _ = reply_tx.send(WorkerReply::Notice(
+                                format!("max_tokens -> {active}"),
+                                false,
+                            ));
+                        }
+                        SlashAction::SetTemp(t) => {
+                            session.config_mut().temperature_override = t;
+                            let active = session.config().sampling_params().temperature;
+                            let _ = reply_tx.send(WorkerReply::Notice(
+                                format!("temperature -> {active:.2}"),
+                                false,
+                            ));
                         }
                         SlashAction::Clear => {
                             session.clear_history();
@@ -549,9 +571,37 @@ fn handle_slash_command(
                 });
             }
         }
+        "/max" | "/max_tokens" => {
+            if arg.is_empty() || arg.eq_ignore_ascii_case("auto") {
+                let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::SetMaxTokens(None)));
+            } else if let Ok(n) = arg.parse::<u32>()
+                && n >= 128
+            {
+                let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::SetMaxTokens(Some(n))));
+            } else {
+                ui.transcript.push(TranscriptItem::Notice {
+                    text: "Usage: /max <128..65536|auto>".to_string(),
+                    is_error: true,
+                });
+            }
+        }
+        "/temp" => {
+            if arg.is_empty() || arg.eq_ignore_ascii_case("auto") {
+                let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::SetTemp(None)));
+            } else if let Ok(t) = arg.parse::<f32>()
+                && (0.0..=2.0).contains(&t)
+            {
+                let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::SetTemp(Some(t))));
+            } else {
+                ui.transcript.push(TranscriptItem::Notice {
+                    text: "Usage: /temp <0.0..2.0|auto>".to_string(),
+                    is_error: true,
+                });
+            }
+        }
         "/help" => {
             ui.transcript.push(TranscriptItem::Notice {
-                text: "Commands: /model [dory-npu|bolt-npu|bonsai-npu|router-npu|router-vulkan|<id>] · /effort [none|low|med|high] · /gate [auto_safe|ask|yolo] · /endpoint <url> · /think · /tools · /clear · /quit".to_string(),
+                text: "Commands: /model [<preset|id>] · /effort [none|low|med|high] · /gate [auto_safe|ask|yolo] · /max [<tok>|auto] · /temp [<0..2>|auto] · /endpoint <url> · /think · /tools · /clear · /quit".to_string(),
                 is_error: false,
             });
         }
