@@ -38,6 +38,17 @@ impl ReasoningEffort {
         }
     }
 
+    /// Default `<think>` character ceiling (`0` = disabled/unlimited) before the Phase-2
+    /// `continue_final_message: true` spiral circuit-breaker snaps reasoning (`CHARTER.md` `D3`).
+    pub const fn default_max_think_chars(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Low => 1_400,
+            Self::Medium => 2_600,
+            Self::High => 5_200,
+        }
+    }
+
     /// Cycle effort tier (`Ctrl+E` in TUI / pill click in Web UI).
     #[must_use]
     pub const fn next(self) -> Self {
@@ -80,6 +91,9 @@ pub struct SamplingParams {
     pub top_p: f32,
     pub presence_penalty: f32,
     pub max_tokens: u32,
+    /// Character ceiling on unclosed `<think>` before Phase-2 `continue_final_message` cutover (`0` = unlimited).
+    #[serde(default)]
+    pub max_think_chars: usize,
 }
 
 impl SamplingParams {
@@ -89,7 +103,8 @@ impl SamplingParams {
     ///   open-ended HTML/CSS div repetition loops while keeping tool calls sharp, with `8,192` output
     ///   tokens so full single-file web apps/modules complete without mid-tag truncation.
     /// - `Low..High`: `temp = 0.6, top_p = 0.95, presence_penalty = 0.15` prevents greedy `<think>`
-    ///   borrow-checker spirals, with `12,288..24,576` tokens covering both `<think>` and large files.
+    ///   borrow-checker spirals, paired with `max_think_chars` (`1,400 / 2,600 / 5,200`, `0` = unlimited)
+    ///   and `12,288..24,576` output tokens covering both `<think>` and large files.
     pub fn for_effort(
         effort: ReasoningEffort,
         temperature_override: Option<f32>,
@@ -108,7 +123,17 @@ impl SamplingParams {
             top_p: top_p_override.unwrap_or(default_top_p),
             presence_penalty: 0.15,
             max_tokens: max_tokens_override.unwrap_or(default_max),
+            max_think_chars: effort.default_max_think_chars(),
         }
+    }
+
+    /// Apply an explicit `max_think_chars` override (`Some(0)` disables the circuit-breaker).
+    #[must_use]
+    pub const fn with_max_think_chars_override(mut self, override_chars: Option<usize>) -> Self {
+        if let Some(chars) = override_chars {
+            self.max_think_chars = chars;
+        }
+        self
     }
 }
 
@@ -123,17 +148,25 @@ mod tests {
         assert!((none.top_p - 0.95).abs() < 1e-6);
         assert!((none.presence_penalty - 0.15).abs() < 1e-6);
         assert_eq!(none.max_tokens, 8192);
+        assert_eq!(none.max_think_chars, 0);
 
         let low = SamplingParams::for_effort(ReasoningEffort::Low, None, None, None);
         assert!((low.temperature - 0.6).abs() < 1e-6);
         assert!((low.top_p - 0.95).abs() < 1e-6);
         assert_eq!(low.max_tokens, 12288);
+        assert_eq!(low.max_think_chars, 1_400);
 
         let med = SamplingParams::for_effort(ReasoningEffort::Medium, None, None, None);
         assert_eq!(med.max_tokens, 16384);
+        assert_eq!(med.max_think_chars, 2_600);
 
         let high = SamplingParams::for_effort(ReasoningEffort::High, None, None, None);
         assert_eq!(high.max_tokens, 24576);
+        assert_eq!(high.max_think_chars, 5_200);
+        assert_eq!(
+            high.with_max_think_chars_override(Some(0)).max_think_chars,
+            0
+        );
     }
 
     #[test]

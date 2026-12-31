@@ -352,10 +352,22 @@ pub fn compact_mcp_tool_for_slm(raw: &Value) -> Option<ToolSchema> {
     if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         props.remove("session_id");
         props.remove("agent_id");
-        // Strip redundant verbose property descriptions on self-named SLM slots
-        for key in ["question", "note", "instruction", "confirm", "confirm_id"] {
+        // Strip redundant verbose property descriptions on self-named SLM slots (`D2` <= 800-tok budget)
+        for key in [
+            "question",
+            "note",
+            "instruction",
+            "confirm",
+            "confirm_id",
+            "steps",
+        ] {
             if let Some(prop_obj) = props.get_mut(key).and_then(Value::as_object_mut) {
                 prop_obj.remove("description");
+                if key == "steps"
+                    && let Some(items) = prop_obj.get_mut("items").and_then(Value::as_object_mut)
+                {
+                    items.remove("description");
+                }
             }
         }
     }

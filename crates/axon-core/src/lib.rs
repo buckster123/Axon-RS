@@ -16,7 +16,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use config::{ApprovalMode, AxonConfig, BUILTIN_PRESETS, ModelPreset};
 pub use llm::{
     AssistantTurnOutput, ChatMessage, ChatRequest, LlmClient, StreamDelta, ToolCallSpec,
-    TurnTelemetry,
+    TurnTelemetry, snap_think_to_clause_boundary,
 };
 pub use mcp::{CerebroMcpClient, CerebroStatus, GuardedConfirmChallenge};
 pub use sampling::{ReasoningEffort, SamplingParams};

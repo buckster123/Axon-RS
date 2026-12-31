@@ -35,6 +35,7 @@ Explicitly excludes model hosting, weight quantization, and raw 67-tool `Cerebro
 | `agent_id` | `AXON_AGENT_ID` | `"AXON"` | Default `agent_id` stamped onto `cerebro_*` calls |
 | `max_tool_steps` | `AXON_MAX_STEPS` | `12` | Per-user-turn tool loop ceiling preventing runaway SLM loops |
 | `bash_timeout_secs` | `AXON_BASH_TIMEOUT` | `30` | Hard wall-clock timeout per `bash` invocation |
+| `max_think_chars_override` | `AXON_MAX_THINK_CHARS` | `None` (effort default) | Optional `<think>` char cap override (`0` / `"off"` = unlimited; `"auto"` = effort default) |
 
 ### Built-in SLM Presets (`/model` & top-bar switcher)
 
@@ -85,12 +86,12 @@ Rules:
 pub enum ReasoningEffort { None, Low, Medium, High }
 ```
 
-| `ReasoningEffort` | Wire `reasoning_effort` | Default `temperature` | Default `top_p` | `presence_penalty` | Default `max_tokens` | Rationale |
-|---|---|---|---|---|---|---|
-| `None` | `"none"` | `0.2` | `0.95` | `0.15` | `8192` | Fast `22–66 tok/s` tool calls & full single-file gens without greedy `<div>` repetition loops |
-| `Low` | `"low"` | `0.6` | `0.95` | `0.15` | `12288` | Light `<think>` + full single-file output headroom |
-| `Medium` | `"medium"` | `0.6` | `0.95` | `0.15` | `16384` | Balanced `<think>` + large file headroom |
-| `High` | `"high"` | `0.6` | `0.95` | `0.15` | `24576` | Deep multi-constraint reasoning headroom on 64K ctx |
+| `ReasoningEffort` | Wire `reasoning_effort` | Default `temperature` | Default `top_p` | `presence_penalty` | Default `max_tokens` | Default `max_think_chars` | Rationale |
+|---|---|---|---|---|---|---|---|
+| `None` | `"none"` | `0.2` | `0.95` | `0.15` | `8192` | `0` (off) | Fast `22–66 tok/s` tool calls & full single-file gens without greedy `<div>` repetition loops |
+| `Low` | `"low"` | `0.6` | `0.95` | `0.15` | `12288` | `1400` (~350t) | Concise `<think>` capped before 4B verification spirals + full output headroom |
+| `Medium` | `"medium"` | `0.6` | `0.95` | `0.15` | `16384` | `2600` (~650t) | Balanced `<think>` + large file headroom |
+| `High` | `"high"` | `0.6` | `0.95` | `0.15` | `24576` | `5200` (~1300t) | Deep multi-constraint reasoning headroom on 64K ctx |
 
 ---
 
@@ -112,10 +113,11 @@ pub enum ReasoningEffort { None, Low, Medium, High }
 ```
 *(If an endpoint rejects `stream_options`, `axon-core` transparently retries without `stream_options` or supports non-streaming JSON responses.)*
 
-### Streaming & Fallback Parsing
-1. **Reasoning extraction:** Accumulates `choices[0].delta.reasoning_content` (or `reasoning`), AND detects inline `<think>...</think>` blocks inside `delta.content` when talking to `llama.cpp` / generic backends that don't split `reasoning_content`.
-2. **Tool-call extraction:** Accumulates OpenAI streamed `delta.tool_calls` fragments by `index` (`id`, `function.name`, `function.arguments`). If `tool_calls` is empty at `[DONE]` / `finish_reason`, runs a pure-fn fallback parser for Qwen/Hermes-style `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks inside assistant text so slightly noisy 4B completions still execute tools cleanly.
-3. **NPU Telemetry (`TurnTelemetry`):**
+### Streaming, `<think>` Spiral Circuit-Breaker & Fallback Parsing
+1. **Reasoning extraction & disarm-on-output:** Accumulates `choices[0].delta.reasoning_content` (or `reasoning` / `thinking`), AND detects inline `<think>...</think>` blocks inside `delta.content` when talking to `llama.cpp` / generic backends that don't split `reasoning_content`. Permanently disarms the `max_think_chars` circuit-breaker for the active request the instant `</think>`, post-think visible `content`, or `delta.tool_calls` arrives.
+2. **Two-phase `<think>` spiral circuit-breaker (`D3`):** While armed (`max_think_chars > 0`), if accumulated `<think>` bytes reach `max_think_chars`, `LlmClient::stream_chat` drops the Phase-1 HTTP socket (`FastFlowLM` `is_cancelled()`), snaps reasoning safely via `floor_char_boundary` to the last newline/clause boundary, emits `[↯ think circuit-breaker: concluding analysis]`, and issues Phase 2 with a trailing `assistant` message (`"<think>\n{snapped}\nConcluding analysis: emit the concise response or tool call now.\n</think>\n"`, `tool_calls: None`), `"continue_final_message": true`, and `"temperature": 0.2`. If a strict non-`flm`/vLLM endpoint rejects `"continue_final_message": true` with HTTP `400`/`422`, `axon-core` retries once on the original `messages` with `"reasoning_effort": "none"` while suppressing duplicate `Think` deltas, and sets `TurnTelemetry::think_circuit_broken = true`.
+3. **Tool-call extraction:** Accumulates OpenAI streamed `delta.tool_calls` fragments by `index` (`id`, `function.name`, `function.arguments`). If `tool_calls` is empty at `[DONE]` / `finish_reason`, runs a pure-fn fallback parser for Qwen/Hermes-style `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks inside assistant text so slightly noisy 4B completions still execute tools cleanly.
+4. **NPU Telemetry (`TurnTelemetry`):**
    - Extracts `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total_tokens`.
    - Extracts `FastFlowLM` extensions when present:
      - `decoding_speed_tps: Option<f64>` (falls back to `completion_tokens / decode_elapsed_s`)

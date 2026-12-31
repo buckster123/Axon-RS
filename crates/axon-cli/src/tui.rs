@@ -177,6 +177,7 @@ enum SlashAction {
     CycleGate,
     SetGate(ApprovalMode),
     SetMaxTokens(Option<u32>),
+    SetMaxThinkChars(Option<usize>),
     SetTemp(Option<f32>),
     Clear,
 }
@@ -312,6 +313,19 @@ pub async fn run_interactive_tui(mut session: AgentSession) -> Result<()> {
                             let active = session.config().sampling_params().max_tokens;
                             let _ = reply_tx.send(WorkerReply::Notice(
                                 format!("max_tokens -> {active}"),
+                                false,
+                            ));
+                        }
+                        SlashAction::SetMaxThinkChars(mtc) => {
+                            session.config_mut().max_think_chars_override = mtc;
+                            let active = session.config().sampling_params().max_think_chars;
+                            let label = if active == 0 {
+                                "unlimited (0)".to_string()
+                            } else {
+                                format!("{active} chars")
+                            };
+                            let _ = reply_tx.send(WorkerReply::Notice(
+                                format!("max_think_chars -> {label}"),
                                 false,
                             ));
                         }
@@ -585,6 +599,20 @@ fn handle_slash_command(
                 });
             }
         }
+        "/think_cap" => {
+            if arg.is_empty() || arg.eq_ignore_ascii_case("auto") {
+                let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::SetMaxThinkChars(None)));
+            } else if matches!(arg.to_ascii_lowercase().as_str(), "off" | "unlimited") {
+                let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::SetMaxThinkChars(Some(0))));
+            } else if let Ok(n) = arg.parse::<usize>() {
+                let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::SetMaxThinkChars(Some(n))));
+            } else {
+                ui.transcript.push(TranscriptItem::Notice {
+                    text: "Usage: /think_cap <chars|0|off|auto>".to_string(),
+                    is_error: true,
+                });
+            }
+        }
         "/temp" => {
             if arg.is_empty() || arg.eq_ignore_ascii_case("auto") {
                 let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::SetTemp(None)));
@@ -601,7 +629,7 @@ fn handle_slash_command(
         }
         "/help" => {
             ui.transcript.push(TranscriptItem::Notice {
-                text: "Commands: /model [<preset|id>] · /effort [none|low|med|high] · /gate [auto_safe|ask|yolo] · /max [<tok>|auto] · /temp [<0..2>|auto] · /endpoint <url> · /think · /tools · /clear · /quit".to_string(),
+                text: "Commands: /model [<preset|id>] · /effort [none|low|med|high] · /think_cap [<chars>|0|auto] · /gate [auto_safe|ask|yolo] · /max [<tok>|auto] · /temp [<0..2>|auto] · /endpoint <url> · /think · /tools · /clear · /quit".to_string(),
                 is_error: false,
             });
         }

@@ -115,6 +115,8 @@ pub struct TurnTelemetry {
     pub ttft_ms: u64,
     pub wall_ms: u64,
     pub prefix_cache_lookup: Option<String>,
+    #[serde(default)]
+    pub think_circuit_broken: bool,
 }
 
 impl TurnTelemetry {
@@ -168,6 +170,64 @@ pub struct ChatRequest<'a> {
     pub sampling: SamplingParams,
 }
 
+const THINK_BREAKER_BRIDGE_INITIAL: &str =
+    "Concluding analysis: emit the concise response or tool call now.";
+const THINK_BREAKER_BRIDGE_AFTER_TOOL: &str =
+    "Concluding analysis: use the tool results above to answer concisely now.";
+const THINK_BREAKER_UI_NOTICE: &str = "\n[↯ think circuit-breaker: concluding analysis]\n";
+
+/// Snap `reasoning` to at most `max_bytes` UTF-8 bytes on a clean newline or clause boundary,
+/// guaranteed never to panic or slice mid-codepoint (`┌─`, `│`, `→`, `—`, `æøå`, 4-byte emoji).
+#[must_use]
+pub fn snap_think_to_clause_boundary(reasoning: &str, max_bytes: usize) -> &str {
+    if max_bytes == 0 || reasoning.is_empty() {
+        return "";
+    }
+    if reasoning.len() <= max_bytes {
+        return reasoning.trim_end();
+    }
+    let hard_end = reasoning.floor_char_boundary(max_bytes);
+    if hard_end == 0 {
+        return "";
+    }
+    let prefix = &reasoning[..hard_end];
+    let search_floor = prefix.floor_char_boundary(hard_end / 2);
+
+    if let Some(rel_nl) = prefix[search_floor..].rfind('\n') {
+        let cut = search_floor + rel_nl;
+        let trimmed = prefix[..cut].trim_end();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+
+    for punct in [". ", "; ", ": ", "! ", "? ", ", "] {
+        if let Some(rel_p) = prefix[search_floor..].rfind(punct) {
+            let cut = search_floor + rel_p + 1;
+            if prefix.is_char_boundary(cut) {
+                let trimmed = prefix[..cut].trim_end();
+                if !trimmed.is_empty() {
+                    return trimmed;
+                }
+            }
+        }
+    }
+
+    if let Some((byte_idx, _)) = prefix[search_floor..]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+    {
+        let cut = search_floor + byte_idx;
+        let trimmed = prefix[..cut].trim_end();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+
+    prefix.trim_end()
+}
+
 impl LlmClient {
     pub fn new() -> Self {
         let http = Client::builder()
@@ -180,6 +240,11 @@ impl LlmClient {
     }
 
     /// Execute one streaming `/v1/chat/completions` turn, invoking `on_delta` live as tokens arrive.
+    ///
+    /// When `sampling.max_think_chars > 0` and unclosed `<think>` reasoning exceeds the ceiling before
+    /// `</think>`, visible text, or `tool_calls` appear (`CHARTER.md` `D3`), Phase 1 is aborted cleanly
+    /// and Phase 2 resumes via `"continue_final_message": true` (`temperature = 0.2`) with an HTTP `400`
+    /// fallback for strict non-`FastFlowLM`/vLLM endpoints.
     pub async fn stream_chat<F>(
         &self,
         req_spec: ChatRequest<'_>,
@@ -197,6 +262,7 @@ impl LlmClient {
             sampling,
         } = req_spec;
         let url = format!("{}/chat/completions", endpoint_url.trim_end_matches('/'));
+        let mut include_stream_options = true;
         let mut body = json!({
             "model": model,
             "messages": messages,
@@ -235,6 +301,7 @@ impl LlmClient {
             }
             let retry_resp = retry_req.send().await?;
             if retry_resp.status().is_success() {
+                include_stream_options = false;
                 resp = retry_resp;
             }
         }
@@ -269,8 +336,9 @@ impl LlmClient {
         let mut acc = SseAssembler::new(model.to_string(), started);
         let mut line_buf = String::new();
         let mut byte_stream = resp.bytes_stream();
+        let mut tripped_think_cap = false;
 
-        while let Some(chunk_res) = byte_stream.next().await {
+        'phase1: while let Some(chunk_res) = byte_stream.next().await {
             let chunk = chunk_res.context("error reading SSE stream chunk")?;
             let text = String::from_utf8_lossy(&chunk);
             line_buf.push_str(&text);
@@ -279,14 +347,224 @@ impl LlmClient {
                 let line = line_buf[..nl].trim_end_matches('\r').to_string();
                 line_buf.drain(..=nl);
                 acc.feed_line(&line, &mut on_delta)?;
+                if sampling.max_think_chars > 0
+                    && !acc.think_breaker_disarmed()
+                    && acc.reasoning_len() >= sampling.max_think_chars
+                {
+                    tripped_think_cap = true;
+                    break 'phase1;
+                }
+            }
+        }
+        if !tripped_think_cap && !line_buf.trim().is_empty() {
+            let tail = line_buf.trim_end_matches('\r').to_string();
+            acc.feed_line(&tail, &mut on_delta)?;
+            if sampling.max_think_chars > 0
+                && !acc.think_breaker_disarmed()
+                && acc.reasoning_len() >= sampling.max_think_chars
+            {
+                tripped_think_cap = true;
+            }
+        }
+
+        if !tripped_think_cap {
+            return Ok(acc.finish());
+        }
+
+        // Drop Phase-1 stream immediately so upstream (`FastFlowLM` `is_cancelled()`) stops decoding `<think>`.
+        drop(byte_stream);
+
+        let phase1_ttft_ms = acc
+            .first_token_at
+            .map(|t| t.duration_since(started).as_millis() as u64);
+        let phase1_reasoning_est_tokens = ((acc.reasoning_len() as u32) / 4).max(1);
+        let snapped =
+            snap_think_to_clause_boundary(&acc.reasoning, sampling.max_think_chars).to_string();
+        on_delta(StreamDelta::Think(THINK_BREAKER_UI_NOTICE.to_string()));
+
+        let phase2_out = self
+            .execute_phase2_after_think_cap(
+                &url,
+                api_key,
+                model,
+                messages,
+                tools,
+                sampling,
+                include_stream_options,
+                &snapped,
+                started,
+                &mut on_delta,
+            )
+            .await?;
+
+        let total_wall_ms = started.elapsed().as_millis() as u64;
+        let mut telemetry = phase2_out.telemetry;
+        telemetry.wall_ms = total_wall_ms;
+        if let Some(ttft) = phase1_ttft_ms {
+            telemetry.ttft_ms = ttft;
+        }
+        telemetry.completion_tokens = telemetry
+            .completion_tokens
+            .saturating_add(phase1_reasoning_est_tokens);
+        telemetry.think_circuit_broken = true;
+
+        let combined_reasoning = format!(
+            "{snapped}\n[↯ think circuit-breaker: capped at {} chars]",
+            sampling.max_think_chars
+        );
+
+        Ok(AssistantTurnOutput {
+            content: phase2_out.content,
+            reasoning: combined_reasoning,
+            tool_calls: phase2_out.tool_calls,
+            finish_reason: phase2_out.finish_reason,
+            telemetry,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_phase2_after_think_cap<F>(
+        &self,
+        url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSchema],
+        sampling: SamplingParams,
+        include_stream_options: bool,
+        snapped_reasoning: &str,
+        turn_started: Instant,
+        on_delta: &mut F,
+    ) -> Result<AssistantTurnOutput>
+    where
+        F: FnMut(StreamDelta),
+    {
+        let bridge_line = if messages.last().is_some_and(|m| m.role == "tool") {
+            THINK_BREAKER_BRIDGE_AFTER_TOOL
+        } else {
+            THINK_BREAKER_BRIDGE_INITIAL
+        };
+        let closed_think = format!("<think>\n{snapped_reasoning}\n{bridge_line}\n</think>\n");
+        let mut phase2_messages = messages.to_vec();
+        phase2_messages.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: Some(closed_think),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        });
+
+        let mut body = json!({
+            "model": model,
+            "messages": phase2_messages,
+            "continue_final_message": true,
+            "temperature": 0.2f32,
+            "top_p": 0.95f32,
+            "presence_penalty": sampling.presence_penalty,
+            "max_tokens": sampling.max_tokens,
+            "stream": true,
+        });
+        if include_stream_options {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::to_value(tools)?;
+        }
+
+        let mut req = self.http.post(url).json(&body);
+        if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+            req = req.bearer_auth(key);
+        }
+        let mut resp = req
+            .send()
+            .await
+            .with_context(|| format!("failed to connect to LLM endpoint {url} (phase 2)"))?;
+
+        // Graceful fallback for strict OpenAI-compatible servers that reject `continue_final_message: true`
+        // with HTTP 400 / 422: retry with `reasoning_effort = "none"` on original `messages` without
+        // duplicating already-emitted Phase-1 `Think` deltas.
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            let mut fallback_body = json!({
+                "model": model,
+                "messages": messages,
+                "temperature": 0.2f32,
+                "top_p": 0.95f32,
+                "presence_penalty": sampling.presence_penalty,
+                "max_tokens": sampling.max_tokens,
+                "reasoning_effort": "none",
+                "stream": true,
+            });
+            if include_stream_options {
+                fallback_body["stream_options"] = json!({ "include_usage": true });
+            }
+            if !tools.is_empty() {
+                fallback_body["tools"] = serde_json::to_value(tools)?;
+            }
+            let mut retry_req = self.http.post(url).json(&fallback_body);
+            if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+                retry_req = retry_req.bearer_auth(key);
+            }
+            resp = retry_req.send().await.with_context(|| {
+                format!("failed to connect to LLM endpoint {url} (phase 2 fallback)")
+            })?;
+        }
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            bail!(
+                "LLM HTTP {status} from {url} (phase 2): {}",
+                truncate_err(&err_body)
+            );
+        }
+
+        // Forward only post-think visible `Text` and `ToolDrafting` deltas during Phase 2 so
+        // Phase-1 `Think` deltas are never duplicated even on HTTP 400 `reasoning_effort = "none"` fallback.
+        let mut forward_non_think = |delta: StreamDelta| match delta {
+            StreamDelta::Think(_) => {}
+            other => on_delta(other),
+        };
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if content_type.contains("application/json") && !content_type.contains("event-stream") {
+            let raw = resp.text().await?;
+            let wall_ms = turn_started.elapsed().as_millis() as u64;
+            let out = parse_non_streaming_response(&raw, model, wall_ms)?;
+            if !out.content.is_empty() {
+                forward_non_think(StreamDelta::Text(out.content.clone()));
+            }
+            return Ok(out);
+        }
+
+        let mut phase2_acc = SseAssembler::new(model.to_string(), Instant::now());
+        let mut line_buf = String::new();
+        let mut byte_stream = resp.bytes_stream();
+        while let Some(chunk_res) = byte_stream.next().await {
+            let chunk = chunk_res.context("error reading Phase-2 SSE stream chunk")?;
+            let text = String::from_utf8_lossy(&chunk);
+            line_buf.push_str(&text);
+            while let Some(nl) = line_buf.find('\n') {
+                let line = line_buf[..nl].trim_end_matches('\r').to_string();
+                line_buf.drain(..=nl);
+                phase2_acc.feed_line(&line, &mut forward_non_think)?;
             }
         }
         if !line_buf.trim().is_empty() {
             let tail = line_buf.trim_end_matches('\r').to_string();
-            acc.feed_line(&tail, &mut on_delta)?;
+            phase2_acc.feed_line(&tail, &mut forward_non_think)?;
         }
 
-        Ok(acc.finish())
+        Ok(phase2_acc.finish())
     }
 }
 
@@ -307,6 +585,9 @@ pub struct SseAssembler {
     raw_content: String,
     emitted_visible_len: usize,
     in_inline_think: bool,
+    saw_think_close: bool,
+    saw_visible_output: bool,
+    saw_tool_calls: bool,
     inline_scan_buf: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     finish_reason: Option<String>,
@@ -323,11 +604,27 @@ impl SseAssembler {
             raw_content: String::new(),
             emitted_visible_len: 0,
             in_inline_think: false,
+            saw_think_close: false,
+            saw_visible_output: false,
+            saw_tool_calls: false,
             inline_scan_buf: String::new(),
             tool_calls: BTreeMap::new(),
             finish_reason: None,
             usage_json: None,
         }
+    }
+
+    /// Active accumulated UTF-8 byte length of `<think>` reasoning.
+    #[must_use]
+    pub fn reasoning_len(&self) -> usize {
+        self.reasoning.len()
+    }
+
+    /// Permanently `true` for this turn as soon as `</think>`, post-think visible `content`,
+    /// or `delta.tool_calls` begins streaming (`MSG-062` Guard #2).
+    #[must_use]
+    pub fn think_breaker_disarmed(&self) -> bool {
+        self.saw_think_close || self.saw_visible_output || self.saw_tool_calls
     }
 
     pub fn feed_line<F>(&mut self, line: &str, on_delta: &mut F) -> Result<()>
@@ -368,10 +665,11 @@ impl SseAssembler {
                     continue;
                 };
 
-                // 1. Dedicated `reasoning_content` / `reasoning` delta (`FastFlowLM`, vLLM, DeepSeek/Nemotron).
+                // 1. Dedicated `reasoning_content` / `reasoning` / `thinking` delta (`FastFlowLM`, vLLM, DeepSeek/Nemotron).
                 if let Some(rc) = delta
                     .get("reasoning_content")
                     .or_else(|| delta.get("reasoning"))
+                    .or_else(|| delta.get("thinking"))
                     .and_then(Value::as_str)
                     && !rc.is_empty()
                 {
@@ -390,6 +688,9 @@ impl SseAssembler {
 
                 // 3. Streamed `tool_calls` fragments.
                 if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    if !tcs.is_empty() {
+                        self.saw_tool_calls = true;
+                    }
                     self.mark_first_token();
                     for (pos, tc) in tcs.iter().enumerate() {
                         let idx = tc
@@ -447,6 +748,9 @@ impl SseAssembler {
                 if let Some(pos) = self.inline_scan_buf.find("<think>") {
                     let before = self.inline_scan_buf[..pos].to_string();
                     if !before.is_empty() {
+                        if !before.trim().is_empty() {
+                            self.saw_visible_output = true;
+                        }
                         self.raw_content.push_str(&before);
                         self.emitted_visible_len += before.len();
                         on_delta(StreamDelta::Text(before));
@@ -461,6 +765,9 @@ impl SseAssembler {
                 if safe_len > 0 {
                     let emit = self.inline_scan_buf[..safe_len].to_string();
                     self.inline_scan_buf.drain(..safe_len);
+                    if !self.reasoning.is_empty() || !emit.trim().is_empty() {
+                        self.saw_visible_output = true;
+                    }
                     self.raw_content.push_str(&emit);
                     self.emitted_visible_len += emit.len();
                     on_delta(StreamDelta::Text(emit));
@@ -475,6 +782,7 @@ impl SseAssembler {
                     }
                     self.inline_scan_buf.drain(..pos + "</think>".len());
                     self.in_inline_think = false;
+                    self.saw_think_close = true;
                     continue;
                 }
                 let hold = partial_tag_suffix(&self.inline_scan_buf, "</think>");
@@ -825,5 +1133,278 @@ data: [DONE]
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].function.name, "bash");
         assert_eq!(out.tool_calls[0].function.arguments, r#"{"cmd":"pwd"}"#);
+    }
+
+    #[test]
+    fn snap_think_to_clause_boundary_is_utf8_safe_across_all_byte_caps() {
+        let sample = "┌── rustc borrow edge ──┐\n│ Step 1 → blåbær &mut slice — check æøå │\n└── Next clause: call cerebro_ask 🦀 now; avoid loop, stay crisp.";
+        for cap in 0..=sample.len() + 16 {
+            let snapped = snap_think_to_clause_boundary(sample, cap);
+            assert!(
+                snapped.len() <= cap,
+                "snapped len {} exceeded cap {cap}",
+                snapped.len()
+            );
+            if cap >= 8 {
+                assert!(!snapped.is_empty(), "unexpected empty snap at cap={cap}");
+            }
+        }
+        // Clause boundary preference: snaps cleanly to newline / punctuation in upper half.
+        let at_110 = snap_think_to_clause_boundary(sample, 110);
+        assert!(
+            at_110.ends_with('│') || at_110.ends_with(';') || at_110.ends_with(','),
+            "expected clause/line snap, got: {at_110:?}"
+        );
+    }
+
+    #[test]
+    fn think_breaker_disarms_permanently_on_close_tag_content_or_tool_calls() {
+        // 1. Inline `</think>` disarms immediately.
+        let mut acc1 = SseAssembler::new("dory".to_string(), Instant::now());
+        acc1.feed_line(
+            r#"data: {"choices":[{"delta":{"content":"<think>short"}}]}"#,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!acc1.think_breaker_disarmed());
+        acc1.feed_line(
+            r#"data: {"choices":[{"delta":{"content":"</think>"}}]}"#,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(acc1.think_breaker_disarmed());
+
+        // 2. Dedicated `reasoning_content` followed by post-think `content` disarms immediately.
+        let mut acc2 = SseAssembler::new("dory2-loopdraft:4b".to_string(), Instant::now());
+        acc2.feed_line(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"Inspecting..."}}]}"#,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!acc2.think_breaker_disarmed());
+        acc2.feed_line(
+            r#"data: {"choices":[{"delta":{"content":"\n"}}]}"#,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(acc2.think_breaker_disarmed());
+
+        // 3. Dedicated `reasoning_content` followed by `tool_calls` disarms immediately.
+        let mut acc3 = SseAssembler::new("dory2-loopdraft:4b".to_string(), Instant::now());
+        acc3.feed_line(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"Calling tool..."}}]}"#,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!acc3.think_breaker_disarmed());
+        acc3.feed_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}"#,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(acc3.think_breaker_disarmed());
+    }
+
+    async fn read_http_json_body(stream: &mut tokio::net::TcpStream) -> Value {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = stream.read(&mut tmp).await.expect("read mock http req");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let hdr_end = pos + 4;
+                header_end = Some(hdr_end);
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(hdr_end) = header_end
+                && buf.len() >= hdr_end + content_len
+            {
+                return serde_json::from_slice(&buf[hdr_end..hdr_end + content_len])
+                    .expect("valid request JSON");
+            }
+        }
+        panic!("incomplete HTTP request");
+    }
+
+    #[tokio::test]
+    async fn think_circuit_breaker_aborts_phase1_and_completes_via_continue_final_message() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Phase 1: stream endless `<think>` chunks past the 120-char test cap.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let req1 = read_http_json_body(&mut sock1).await;
+            assert_eq!(req1["reasoning_effort"], "low");
+            assert!(req1.get("continue_final_message").is_none());
+
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            sock1.write_all(hdr.as_bytes()).await.unwrap();
+            let chunk_a = "data: {\"model\":\"dory2-loopdraft:4b\",\"choices\":[{\"delta\":{\"reasoning_content\":\"┌─ Step 1: check Cargo.toml borrow rules — æøå.\\n\"}}]}\n\n";
+            let chunk_b = "data: {\"model\":\"dory2-loopdraft:4b\",\"choices\":[{\"delta\":{\"reasoning_content\":\"│ Step 2: verify cerebro_ask recall before answering.\\n\"}}]}\n\n";
+            let chunk_c = "data: {\"model\":\"dory2-loopdraft:4b\",\"choices\":[{\"delta\":{\"reasoning_content\":\"└── Step 3: spiral forever without closing think tag...\"}}]}\n\n";
+            let _ = sock1.write_all(chunk_a.as_bytes()).await;
+            let _ = sock1.write_all(chunk_b.as_bytes()).await;
+            let _ = sock1.write_all(chunk_c.as_bytes()).await;
+            let _ = sock1.flush().await;
+
+            // Phase 2: verify `continue_final_message: true` + closed `<think>...</think>\n` wrapper.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_json_body(&mut sock2).await;
+            assert_eq!(req2["continue_final_message"], true);
+            assert!((req2["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-5);
+            let msgs = req2["messages"].as_array().unwrap();
+            let last_msg = msgs.last().unwrap();
+            assert_eq!(last_msg["role"], "assistant");
+            assert!(last_msg.get("tool_calls").is_none());
+            let trailing = last_msg["content"].as_str().unwrap();
+            assert!(trailing.starts_with("<think>\n"));
+            assert!(trailing.ends_with("</think>\n"));
+            assert!(!trailing.contains("spiral forever"));
+
+            let phase2_sse = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"model\":\"dory2-loopdraft:4b\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_p2\",\"type\":\"function\",\"function\":{\"name\":\"cerebro_ask\",\"arguments\":\"{\\\"question\\\":\\\"Dory2 speeds\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"model\":\"dory2-loopdraft:4b\",\"choices\":[],\"usage\":{\"prompt_tokens\":310,\"prompt_tokens_details\":{\"cached_tokens\":265},\"completion_tokens\":19,\"decoding_speed_tps\":52.4,\"flm_prefix_cache\":{\"lookup\":\"hit\"}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            sock2.write_all(phase2_sse.as_bytes()).await.unwrap();
+        });
+
+        let client = LlmClient::new();
+        let messages = vec![
+            ChatMessage::system("You are Axon."),
+            ChatMessage::user("Check Dory2 speeds"),
+        ];
+        let sampling =
+            SamplingParams::for_effort(crate::sampling::ReasoningEffort::Low, None, None, None)
+                .with_max_think_chars_override(Some(120));
+
+        let mut deltas = Vec::new();
+        let endpoint = format!("http://{addr}/v1");
+        let out = client
+            .stream_chat(
+                ChatRequest {
+                    endpoint_url: &endpoint,
+                    api_key: None,
+                    model: "dory2-loopdraft:4b",
+                    messages: &messages,
+                    tools: &[],
+                    sampling,
+                },
+                |d| deltas.push(d),
+            )
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+        assert!(out.telemetry.think_circuit_broken);
+        assert_eq!(out.telemetry.is_cache_hit(), Some(true));
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].function.name, "cerebro_ask");
+        assert!(out.reasoning.contains("capped at 120 chars"));
+        let notice_count = deltas
+            .iter()
+            .filter(|d| matches!(d, StreamDelta::Think(t) if t.contains("think circuit-breaker")))
+            .count();
+        assert_eq!(notice_count, 1);
+    }
+
+    #[tokio::test]
+    async fn phase2_http_400_falls_back_cleanly_without_duplicating_think_deltas() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. Phase 1 trips cap.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut sock1).await;
+            let sse1 = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<think>First thought line.\\nSecond thought line exceeding eighty byte ceiling easily here...\"}}]}\n\n"
+            );
+            let _ = sock1.write_all(sse1.as_bytes()).await;
+
+            // 2. Phase 2 rejects `continue_final_message` with HTTP 400.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_json_body(&mut sock2).await;
+            assert_eq!(req2["continue_final_message"], true);
+            let err_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 45\r\nConnection: close\r\n\r\n{\"error\":\"continue_final_message unsupported\"}";
+            sock2.write_all(err_resp.as_bytes()).await.unwrap();
+
+            // 3. Fallback retries with `reasoning_effort = "none"`; even if server emits `<think>`, no duplicate ThinkDelta reaches UI!
+            let (mut sock3, _) = listener.accept().await.unwrap();
+            let req3 = read_http_json_body(&mut sock3).await;
+            assert_eq!(req3["reasoning_effort"], "none");
+            assert!(req3.get("continue_final_message").is_none());
+            let sse3 = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Duplicate fallback thought that must be suppressed\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Clean fallback answer.\"}},{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            sock3.write_all(sse3.as_bytes()).await.unwrap();
+        });
+
+        let client = LlmClient::new();
+        let messages = vec![ChatMessage::user("Hello")];
+        let sampling =
+            SamplingParams::for_effort(crate::sampling::ReasoningEffort::Low, None, None, None)
+                .with_max_think_chars_override(Some(60));
+
+        let mut deltas = Vec::new();
+        let endpoint = format!("http://{addr}/v1");
+        let out = client
+            .stream_chat(
+                ChatRequest {
+                    endpoint_url: &endpoint,
+                    api_key: None,
+                    model: "strict-openai",
+                    messages: &messages,
+                    tools: &[],
+                    sampling,
+                },
+                |d| deltas.push(d),
+            )
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+        assert!(out.telemetry.think_circuit_broken);
+        assert_eq!(out.content, "Clean fallback answer.");
+        assert!(
+            !deltas.iter().any(|d| matches!(
+                d,
+                StreamDelta::Think(t) if t.contains("Duplicate fallback thought")
+            )),
+            "HTTP 400 fallback leaked duplicate Think delta: {deltas:?}"
+        );
+        let text_deltas: Vec<&str> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_deltas.concat(), "Clean fallback answer.");
     }
 }
