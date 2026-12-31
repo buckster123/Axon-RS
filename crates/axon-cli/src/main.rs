@@ -40,6 +40,10 @@ struct Cli {
     #[arg(long, global = true)]
     max_tokens: Option<u32>,
 
+    /// Override `<think>` spiral circuit-breaker char cap (`0` = unlimited; defaults: 0/1400/2600/5200 by effort).
+    #[arg(long, global = true)]
+    max_think_chars: Option<usize>,
+
     /// Override sampling `temperature` (0.0..2.0).
     #[arg(long, global = true)]
     temp: Option<f32>,
@@ -119,6 +123,9 @@ async fn main() -> Result<()> {
     }
     if let Some(mt) = cli.max_tokens {
         cfg.max_tokens_override = Some(mt.max(128));
+    }
+    if let Some(mtc) = cli.max_think_chars {
+        cfg.max_think_chars_override = Some(mtc);
     }
     if let Some(t) = cli.temp {
         cfg.temperature_override = Some(t.clamp(0.0, 2.0));
@@ -306,8 +313,13 @@ async fn run_oneshot_cli(session: &mut AgentSession, prompt: &str) -> Result<()>
                         .as_deref()
                         .unwrap_or("-")
                         .to_uppercase();
+                    let think_cap = if telemetry.think_circuit_broken {
+                        " · think_cap=TRIPPED"
+                    } else {
+                        ""
+                    };
                     eprintln!(
-                        "\x1b[2m  [npu: prompt={} tok ({pp}) · gen={} tok ({tg}) · ttft={}ms · cache={cache}]\x1b[0m",
+                        "\x1b[2m  [npu: prompt={} tok ({pp}) · gen={} tok ({tg}) · ttft={}ms · cache={cache}{think_cap}]\x1b[0m",
                         telemetry.prompt_tokens, telemetry.completion_tokens, telemetry.ttft_ms
                     );
                 }

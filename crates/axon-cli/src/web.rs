@@ -189,6 +189,7 @@ struct ConfigPatch {
     model: Option<String>,
     endpoint_url: Option<String>,
     reasoning_effort: Option<ReasoningEffort>,
+    max_think_chars: Option<usize>,
     approval_mode: Option<ApprovalMode>,
 }
 
@@ -217,6 +218,9 @@ async fn handle_config(
     }
     if let Some(e) = patch.reasoning_effort {
         guard.config_mut().reasoning_effort = e;
+    }
+    if let Some(mtc) = patch.max_think_chars {
+        guard.config_mut().max_think_chars_override = Some(mtc);
     }
     if let Some(g) = patch.approval_mode {
         guard.config_mut().approval_mode = g;

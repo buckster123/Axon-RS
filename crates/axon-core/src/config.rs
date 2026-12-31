@@ -135,6 +135,8 @@ pub struct AxonConfig {
     pub temperature_override: Option<f32>,
     pub top_p_override: Option<f32>,
     pub max_tokens_override: Option<u32>,
+    /// Optional `<think>` character ceiling override (`Some(0)` = unlimited, `None` = effort default).
+    pub max_think_chars_override: Option<usize>,
 }
 
 impl Default for AxonConfig {
@@ -156,6 +158,7 @@ impl Default for AxonConfig {
             temperature_override: None,
             top_p_override: None,
             max_tokens_override: None,
+            max_think_chars_override: None,
         }
     }
 }
@@ -274,6 +277,20 @@ impl AxonConfig {
         {
             self.temperature_override = Some(t);
         }
+        if let Ok(v) = env::var("AXON_MAX_THINK_CHARS")
+            && !v.trim().is_empty()
+        {
+            let norm = v.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "auto" => self.max_think_chars_override = None,
+                "off" | "unlimited" | "none" => self.max_think_chars_override = Some(0),
+                _ => {
+                    if let Ok(n) = norm.parse::<usize>() {
+                        self.max_think_chars_override = Some(n);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -292,6 +309,7 @@ impl AxonConfig {
             self.top_p_override,
             self.max_tokens_override,
         )
+        .with_max_think_chars_override(self.max_think_chars_override)
     }
 
     /// Match a built-in preset alias (`dory-npu`, `bolt-npu`, ...) or set raw `model` directly.
