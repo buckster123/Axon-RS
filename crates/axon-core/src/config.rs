@@ -1,9 +1,11 @@
-//! Configuration, approval modes, and built-in local NPU/Vulkan SLM presets (`docs/design.md` §2).
+//! Configuration, approval modes, session-immutable Colony tool presets, and built-in local
+//! NPU/Vulkan SLM presets (`docs/design.md` §2, `CHARTER.md` `D2`, `D10`).
 //!
-//! Invariant: `AxonConfig` implements `Default` manually (never `#[derive(Default)]` alongside
-//! `#[serde(default)]`).
+//! Invariant: `AxonConfig` and nested config structs implement `Default` manually (never
+//! `#[derive(Default)]` alongside `#[serde(default)]`).
 
 use std::{
+    collections::BTreeMap,
     env, fmt, fs,
     path::{Path, PathBuf},
     str::FromStr,
@@ -19,17 +21,93 @@ pub const DEFAULT_MODEL: &str = "dory2-loopdraft:4b";
 pub const DEFAULT_AGENT_ID: &str = "AXON";
 pub const DEFAULT_MAX_TOOL_STEPS: usize = 12;
 pub const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_SOFT_COMPACT_TOKENS: usize = 14_336;
+pub const DEFAULT_KEEP_RECENT_TURNS: usize = 2;
+pub const DEFAULT_PREFRONTAL_URL: &str = "http://127.0.0.1:7320";
+
+/// Session-immutable Colony tool surface preset (`CHARTER.md` `D2`, `D10`, `RFC-COLONY-2027` `CD2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPreset {
+    /// `4` workspace tools + `cerebro-mcp --profile=slm` (`7` tools, `<= 800` tokens).
+    #[default]
+    Minimal,
+    /// `4` workspace tools + `cerebro-mcp` + `hadron-mcp --profile=slm` (`10` tools).
+    Coding,
+    /// `4` workspace tools + `cerebro-mcp` + `occipital-mcp --profile=slm` (`9` tools).
+    Research,
+    /// `4` workspace tools + `cerebro-mcp` + `hadron-mcp` + `occipital-mcp` (`12` tools, `<= 1,150` tokens).
+    Colony,
+}
+
+impl ToolPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Coding => "coding",
+            Self::Research => "research",
+            Self::Colony => "colony",
+        }
+    }
+
+    pub const fn wants_hadron(self) -> bool {
+        matches!(self, Self::Coding | Self::Colony)
+    }
+
+    pub const fn wants_occipital(self) -> bool {
+        matches!(self, Self::Research | Self::Colony)
+    }
+}
+
+impl fmt::Display for ToolPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ToolPreset {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "min" | "default" => Ok(Self::Minimal),
+            "coding" | "code" | "hadron" => Ok(Self::Coding),
+            "research" | "web" | "occipital" => Ok(Self::Research),
+            "colony" | "full" | "all" => Ok(Self::Colony),
+            other => Err(format!(
+                "unknown tool preset '{other}' (expected minimal|coding|research|colony)"
+            )),
+        }
+    }
+}
+
+/// Optional per-server `[mcp.servers.<name>]` override in `config.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerOverride {
+    pub enabled: Option<bool>,
+    pub bin: Option<PathBuf>,
+    pub args: Option<Vec<String>>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// Optional `[mcp]` section in `config.toml` (`[mcp.servers.<name>]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub servers: BTreeMap<String, McpServerOverride>,
+}
 
 /// Interactive human-in-the-loop approval policy (`CHARTER.md` `D5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
-    /// Gate `write_file`, `edit_file`, `bash`, and guarded `cerebro_act`.
+    /// Gate `write_file`, `edit_file`, `bash`, and guarded MCP actions.
     Ask,
-    /// Auto-allow workspace file edits and pure read-only single-command `bash`; gate mutating `bash` and guarded `cerebro_act`.
+    /// Auto-allow workspace file edits and pure read-only single-command `bash`; gate mutating `bash` and server-side `confirm_id` challenges.
     #[default]
     AutoSafe,
-    /// Auto-allow workspace tools (still honors server-side `cerebro_act` `confirm_id` challenges).
+    /// Auto-allow workspace tools (still honors server-side MCP `confirm_id` challenges).
     Yolo,
 }
 
@@ -123,15 +201,28 @@ pub struct AxonConfig {
     #[serde(skip)]
     pub api_key: Option<String>,
     pub model: String,
+    pub tool_preset: ToolPreset,
     pub reasoning_effort: ReasoningEffort,
     pub approval_mode: ApprovalMode,
     pub workspace_root: PathBuf,
     pub cerebro_mcp_bin: PathBuf,
     pub cerebro_data_dir: Option<PathBuf>,
     pub cerebro_enabled: bool,
+    pub hadron_mcp_bin: PathBuf,
+    pub occipital_mcp_bin: PathBuf,
+    pub occipital_embed_model: Option<String>,
+    pub with_prefrontal: bool,
+    pub prefrontal_url: String,
+    pub mcp: McpConfig,
     pub agent_id: String,
     pub max_tool_steps: usize,
     pub bash_timeout_secs: u64,
+    /// Soft prompt-token ceiling triggering CPU-anchored KV auto-compaction (`0` = disabled).
+    pub soft_compact_tokens: usize,
+    /// Number of recent complete user/assistant turns retained after KV auto-compaction.
+    pub keep_recent_turns: usize,
+    /// Directory for `~/.local/share/axon/sessions/<id>.jsonl` (`None` = disable persistence).
+    pub session_log_dir: Option<PathBuf>,
     pub temperature_override: Option<f32>,
     pub top_p_override: Option<f32>,
     pub max_tokens_override: Option<u32>,
@@ -146,15 +237,25 @@ impl Default for AxonConfig {
             endpoint_url: DEFAULT_ENDPOINT_URL.to_string(),
             api_key: None,
             model: DEFAULT_MODEL.to_string(),
+            tool_preset: ToolPreset::Minimal,
             reasoning_effort: ReasoningEffort::None,
             approval_mode: ApprovalMode::AutoSafe,
             workspace_root,
-            cerebro_mcp_bin: default_cerebro_bin(),
+            cerebro_mcp_bin: default_local_bin("cerebro-mcp"),
             cerebro_data_dir: None,
             cerebro_enabled: true,
+            hadron_mcp_bin: default_local_bin("hadron-mcp"),
+            occipital_mcp_bin: default_local_bin("occipital-mcp"),
+            occipital_embed_model: None,
+            with_prefrontal: false,
+            prefrontal_url: DEFAULT_PREFRONTAL_URL.to_string(),
+            mcp: McpConfig::default(),
             agent_id: DEFAULT_AGENT_ID.to_string(),
             max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
             bash_timeout_secs: DEFAULT_BASH_TIMEOUT_SECS,
+            soft_compact_tokens: DEFAULT_SOFT_COMPACT_TOKENS,
+            keep_recent_turns: DEFAULT_KEEP_RECENT_TURNS,
+            session_log_dir: default_session_log_dir(),
             temperature_override: None,
             top_p_override: None,
             max_tokens_override: None,
@@ -215,6 +316,11 @@ impl AxonConfig {
         {
             self.apply_preset_or_model(v.trim());
         }
+        if let Ok(v) = env::var("AXON_PRESET").or_else(|_| env::var("AXON_TOOL_PRESET"))
+            && !v.trim().is_empty()
+        {
+            self.tool_preset = v.parse().map_err(anyhow::Error::msg)?;
+        }
         if let Ok(v) = env::var("AXON_REASONING_EFFORT")
             && !v.trim().is_empty()
         {
@@ -243,10 +349,30 @@ impl AxonConfig {
         if let Ok(v) = env::var("AXON_CEREBRO_ENABLED")
             && !v.trim().is_empty()
         {
-            self.cerebro_enabled = !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            );
+            self.cerebro_enabled = parse_env_bool(&v);
+        }
+        if let Ok(v) = env::var("AXON_HADRON_BIN")
+            && !v.trim().is_empty()
+        {
+            self.hadron_mcp_bin = expand_tilde(v.trim());
+        }
+        if let Ok(v) = env::var("AXON_OCCIPITAL_BIN")
+            && !v.trim().is_empty()
+        {
+            self.occipital_mcp_bin = expand_tilde(v.trim());
+        }
+        if let Ok(v) = env::var("OCCIPITAL_EMBED_MODEL") {
+            self.occipital_embed_model = Some(v);
+        }
+        if let Ok(v) = env::var("AXON_WITH_PREFRONTAL")
+            && !v.trim().is_empty()
+        {
+            self.with_prefrontal = parse_env_bool(&v);
+        }
+        if let Ok(v) = env::var("AXON_PREFRONTAL_URL")
+            && !v.trim().is_empty()
+        {
+            self.prefrontal_url = v.trim().trim_end_matches('/').to_string();
         }
         if let Ok(v) = env::var("AXON_AGENT_ID")
             && !v.trim().is_empty()
@@ -264,6 +390,32 @@ impl AxonConfig {
             && n > 0
         {
             self.bash_timeout_secs = n;
+        }
+        if let Ok(v) = env::var("AXON_COMPACT_TOKENS")
+            && !v.trim().is_empty()
+        {
+            let norm = v.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "0" | "off" | "false" | "none") {
+                self.soft_compact_tokens = 0;
+            } else if let Ok(n) = norm.parse::<usize>() {
+                self.soft_compact_tokens = n;
+            }
+        }
+        if let Ok(v) = env::var("AXON_KEEP_RECENT_TURNS")
+            && let Ok(n) = v.trim().parse::<usize>()
+            && n >= 1
+        {
+            self.keep_recent_turns = n;
+        }
+        if let Ok(v) = env::var("AXON_SESSION_DIR")
+            && !v.trim().is_empty()
+        {
+            let norm = v.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "0" | "off" | "false" | "none") {
+                self.session_log_dir = None;
+            } else {
+                self.session_log_dir = Some(expand_tilde(v.trim()));
+            }
         }
         if let Ok(v) = env::var("AXON_MAX_TOKENS")
             && let Ok(n) = v.trim().parse::<u32>()
@@ -296,10 +448,21 @@ impl AxonConfig {
 
     pub fn normalize_paths(&mut self) {
         self.endpoint_url = self.endpoint_url.trim().trim_end_matches('/').to_string();
+        self.prefrontal_url = self.prefrontal_url.trim().trim_end_matches('/').to_string();
         if let Ok(canon) = self.workspace_root.canonicalize() {
             self.workspace_root = canon;
         }
         self.cerebro_mcp_bin = expand_tilde(&self.cerebro_mcp_bin.to_string_lossy());
+        self.hadron_mcp_bin = expand_tilde(&self.hadron_mcp_bin.to_string_lossy());
+        self.occipital_mcp_bin = expand_tilde(&self.occipital_mcp_bin.to_string_lossy());
+        if let Some(ref dir) = self.session_log_dir {
+            self.session_log_dir = Some(expand_tilde(&dir.to_string_lossy()));
+        }
+        for ov in self.mcp.servers.values_mut() {
+            if let Some(ref bin) = ov.bin {
+                ov.bin = Some(expand_tilde(&bin.to_string_lossy()));
+            }
+        }
     }
 
     pub fn sampling_params(&self) -> SamplingParams {
@@ -312,7 +475,22 @@ impl AxonConfig {
         .with_max_think_chars_override(self.max_think_chars_override)
     }
 
-    /// Match a built-in preset alias (`dory-npu`, `bolt-npu`, ...) or set raw `model` directly.
+    /// Whether a named MCP sibling (`"cerebro"`, `"hadron"`, `"occipital"`) is enabled for this session.
+    pub fn is_mcp_server_enabled(&self, server_name: &str) -> bool {
+        if let Some(ov) = self.mcp.servers.get(server_name)
+            && let Some(explicit) = ov.enabled
+        {
+            return explicit;
+        }
+        match server_name {
+            "cerebro" => self.cerebro_enabled,
+            "hadron" => self.tool_preset.wants_hadron(),
+            "occipital" => self.tool_preset.wants_occipital(),
+            _ => false,
+        }
+    }
+
+    /// Match a built-in model preset alias (`dory-npu`, `bolt-npu`, ...) or set raw `model` directly.
     pub fn apply_preset_or_model(&mut self, name: &str) -> Option<ModelPreset> {
         let trimmed = name.trim();
         if let Some(preset) = BUILTIN_PRESETS
@@ -346,6 +524,13 @@ impl AxonConfig {
     }
 }
 
+fn parse_env_bool(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
 pub fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
         && let Ok(home) = env::var("HOME")
@@ -355,14 +540,26 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn default_cerebro_bin() -> PathBuf {
+fn default_local_bin(binary_name: &str) -> PathBuf {
     if let Ok(home) = env::var("HOME") {
-        let candidate = PathBuf::from(&home).join(".local/bin/cerebro-mcp");
+        let candidate = PathBuf::from(&home).join(".local/bin").join(binary_name);
         if candidate.is_file() {
             return candidate;
         }
     }
-    PathBuf::from("cerebro-mcp")
+    PathBuf::from(binary_name)
+}
+
+pub fn default_session_log_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("axon").join("sessions"));
+    }
+    env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".local/share/axon/sessions"))
 }
 
 #[cfg(test)]
@@ -374,12 +571,39 @@ mod tests {
         let mut cfg: AxonConfig = toml::from_str("").expect("empty toml parses");
         assert_eq!(cfg.endpoint_url, DEFAULT_ENDPOINT_URL);
         assert_eq!(cfg.model, DEFAULT_MODEL);
+        assert_eq!(cfg.tool_preset, ToolPreset::Minimal);
         assert_eq!(cfg.approval_mode, ApprovalMode::AutoSafe);
         assert_eq!(cfg.max_tool_steps, DEFAULT_MAX_TOOL_STEPS);
+        assert_eq!(cfg.soft_compact_tokens, DEFAULT_SOFT_COMPACT_TOKENS);
+        assert_eq!(cfg.keep_recent_turns, DEFAULT_KEEP_RECENT_TURNS);
+        assert!(cfg.is_mcp_server_enabled("cerebro"));
+        assert!(!cfg.is_mcp_server_enabled("hadron"));
+        assert!(!cfg.is_mcp_server_enabled("occipital"));
 
         cfg.api_key = Some("sk-secret-must-never-serialize".to_string());
         let serialized = toml::to_string(&cfg).expect("serializes");
         assert!(!serialized.contains("sk-secret"));
+    }
+
+    #[test]
+    fn tool_presets_and_mcp_servers_toml_overrides_resolve_cleanly() {
+        let raw = r#"
+tool_preset = "colony"
+soft_compact_tokens = 12288
+
+[mcp.servers.occipital]
+enabled = false
+"#;
+        let cfg: AxonConfig = toml::from_str(raw).expect("parses colony toml");
+        assert_eq!(cfg.tool_preset, ToolPreset::Colony);
+        assert_eq!(cfg.soft_compact_tokens, 12288);
+        assert!(cfg.is_mcp_server_enabled("cerebro"));
+        assert!(cfg.is_mcp_server_enabled("hadron"));
+        assert!(!cfg.is_mcp_server_enabled("occipital"));
+        assert_eq!(
+            "research".parse::<ToolPreset>().unwrap(),
+            ToolPreset::Research
+        );
     }
 
     #[test]

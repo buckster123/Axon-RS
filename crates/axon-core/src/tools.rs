@@ -1,6 +1,6 @@
-//! Built-in 4 workspace tools (`read_file`, `write_file`, `edit_file`, `bash`),
-//! `AutoSafe` read-only shell classifier, workspace path confinement, and deterministic
-//! head+tail output caps (`CHARTER.md` `D2`, `D5`, `D6`).
+//! Built-in 4 workspace tools (`read_file`, `write_file`, `edit_file`, `bash`), optional
+//! `--with-prefrontal` `garden_query` verb, `AutoSafe` read-only shell classifier, workspace path
+//! confinement, and deterministic head+tail output caps (`CHARTER.md` `D2`, `D5`, `D6`, `D10`).
 
 use std::{
     path::{Component, Path, PathBuf},
@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{fs, process::Command, time::timeout};
@@ -17,6 +18,7 @@ use crate::config::ApprovalMode;
 
 pub const MAX_BASH_OUTPUT_BYTES: usize = 8 * 1024;
 pub const MAX_READ_FILE_BYTES: usize = 12 * 1024;
+pub const MAX_PREFRONTAL_OUTPUT_BYTES: usize = 3_200;
 pub const DEFAULT_READ_MAX_LINES: usize = 250;
 
 /// OpenAI `/v1/chat/completions` function tool wrapper.
@@ -118,20 +120,68 @@ pub fn builtin_tool_schemas() -> Vec<ToolSchema> {
     ]
 }
 
+/// Optional 1-verb `Prefrontal-RS` (`:7320`) project-garden & live-service probe (`--with-prefrontal`).
+pub fn prefrontal_tool_schema() -> ToolSchema {
+    ToolSchema {
+        kind: "function".to_string(),
+        function: FunctionSchema {
+            name: "garden_query".to_string(),
+            description: "Search ~/Projects symbols/docs or check live Colony services."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["search", "colony", "projects"] },
+                    "query": { "type": "string" }
+                }
+            }),
+        },
+    }
+}
+
 pub fn is_builtin_tool(name: &str) -> bool {
     matches!(name, "read_file" | "write_file" | "edit_file" | "bash")
 }
 
-/// Pure-fn safety classifier enforcing [`ApprovalMode`] (`D5`).
+/// Pure-fn safety classifier enforcing [`ApprovalMode`] (`D5`, `D10`).
 pub fn classify_tool_safety(tool_name: &str, args: &Value, mode: ApprovalMode) -> SafetyVerdict {
     if mode == ApprovalMode::Yolo {
         return SafetyVerdict::AutoAllow;
     }
 
     match tool_name {
-        "read_file" | "cerebro_ask" | "cerebro_save" => SafetyVerdict::AutoAllow,
+        "read_file" | "cerebro_ask" | "cerebro_save" | "web_search" | "web_read"
+        | "hadron_watch" | "garden_query" => SafetyVerdict::AutoAllow,
         // `cerebro_act` runs its dry-run first; server-side `confirm_id` prompts dynamically if guarded!
         "cerebro_act" => SafetyVerdict::AutoAllow,
+        "hadron_dispatch" => {
+            // `apply=true` triggers Hadron's server-side `confirm_id` dry-run challenge; let it preflight once.
+            let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+            if apply || mode == ApprovalMode::AutoSafe {
+                SafetyVerdict::AutoAllow
+            } else {
+                let goal = args.get("goal").and_then(Value::as_str).unwrap_or("<goal>");
+                SafetyVerdict::RequireApproval {
+                    summary: format!("hadron_dispatch: {}", preview_one_line(goal, 96)),
+                }
+            }
+        }
+        "hadron_steer" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("abort");
+            // `amend` / `force_extract` / `pivot` trigger Hadron's server-side `confirm_id` preview.
+            if matches!(action, "amend" | "force_extract" | "pivot")
+                || mode == ApprovalMode::AutoSafe
+            {
+                SafetyVerdict::AutoAllow
+            } else {
+                SafetyVerdict::RequireApproval {
+                    summary: format!("hadron_steer({action})"),
+                }
+            }
+        }
         "write_file" => match mode {
             ApprovalMode::AutoSafe => SafetyVerdict::AutoAllow,
             ApprovalMode::Ask => {
@@ -222,6 +272,138 @@ pub async fn execute_builtin_tool(
         "bash" => exec_bash(args, workspace_root, bash_timeout_secs).await,
         other => Err(anyhow::anyhow!("unknown built-in tool '{other}'")),
     };
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(content) => ToolExecResult {
+            content,
+            is_error: false,
+            duration_ms,
+        },
+        Err(err) => ToolExecResult {
+            content: format!("error: {err:#}"),
+            is_error: true,
+            duration_ms,
+        },
+    }
+}
+
+/// Execute `garden_query` against local `prefrontald` (`127.0.0.1:7320`).
+pub async fn execute_prefrontal_query(
+    args: &Value,
+    prefrontal_url: &str,
+    http: &Client,
+) -> ToolExecResult {
+    let started = Instant::now();
+    let base = prefrontal_url.trim_end_matches('/');
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or(if query.is_empty() { "colony" } else { "search" });
+
+    let outcome: Result<String> = async {
+        match mode {
+            "colony" => {
+                let url = format!("{base}/api/colony");
+                let resp = timeout(Duration::from_secs(5), http.get(&url).send())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("prefrontald timed out at {url}"))??;
+                if !resp.status().is_success() {
+                    bail!("prefrontald HTTP {} at {url}", resp.status());
+                }
+                let val: Value = resp.json().await?;
+                let mut lines = vec!["Colony services:".to_string()];
+                if let Some(arr) = val.get("siblings").and_then(Value::as_array) {
+                    for s in arr {
+                        let name = s.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let live = s.get("live").and_then(Value::as_bool).unwrap_or(false);
+                        let port = s
+                            .get("port")
+                            .and_then(Value::as_u64)
+                            .map_or_else(|| "-".to_string(), |p| format!(":{p}"));
+                        lines.push(format!(
+                            "- {name} ({port}): {}",
+                            if live { "LIVE" } else { "offline" }
+                        ));
+                    }
+                } else {
+                    lines.push(val.to_string());
+                }
+                Ok(truncate_head_tail(
+                    &lines.join("\n"),
+                    MAX_PREFRONTAL_OUTPUT_BYTES,
+                ))
+            }
+            "projects" => {
+                let url = format!("{base}/api/projects");
+                let resp = timeout(Duration::from_secs(5), http.get(&url).send())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("prefrontald timed out at {url}"))??;
+                if !resp.status().is_success() {
+                    bail!("prefrontald HTTP {} at {url}", resp.status());
+                }
+                let val: Value = resp.json().await?;
+                let arr = val
+                    .as_array()
+                    .or_else(|| val.get("projects").and_then(Value::as_array));
+                let mut lines = Vec::new();
+                if let Some(list) = arr {
+                    let needle = query.to_ascii_lowercase();
+                    for p in list
+                        .iter()
+                        .filter(|p| {
+                            needle.is_empty()
+                                || p.to_string().to_ascii_lowercase().contains(&needle)
+                        })
+                        .take(20)
+                    {
+                        let name = p.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let state = p.get("state").and_then(Value::as_str).unwrap_or("-");
+                        let branch = p.get("branch").and_then(Value::as_str).unwrap_or("-");
+                        lines.push(format!("- {name} [{state} · {branch}]"));
+                    }
+                }
+                if lines.is_empty() {
+                    Ok(truncate_head_tail(
+                        &val.to_string(),
+                        MAX_PREFRONTAL_OUTPUT_BYTES,
+                    ))
+                } else {
+                    Ok(truncate_head_tail(
+                        &lines.join("\n"),
+                        MAX_PREFRONTAL_OUTPUT_BYTES,
+                    ))
+                }
+            }
+            _ => {
+                if query.is_empty() {
+                    bail!("garden_query(mode='search') requires a non-empty 'query'");
+                }
+                let resp = timeout(
+                    Duration::from_secs(5),
+                    http.get(format!("{base}/api/search"))
+                        .query(&[("q", query), ("limit", "8")])
+                        .send(),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("prefrontald search timed out"))??;
+                if !resp.status().is_success() {
+                    bail!("prefrontald HTTP {}", resp.status());
+                }
+                let val: Value = resp.json().await?;
+                Ok(truncate_head_tail(
+                    &val.to_string(),
+                    MAX_PREFRONTAL_OUTPUT_BYTES,
+                ))
+            }
+        }
+    }
+    .await;
+
     let duration_ms = started.elapsed().as_millis() as u64;
     match outcome {
         Ok(content) => ToolExecResult {
@@ -592,6 +774,35 @@ mod tests {
         assert!(!is_readonly_safe_bash("rm -rf target"));
         assert!(!is_readonly_safe_bash("cargo test"));
         assert!(!is_readonly_safe_bash("echo $(whoami)"));
+    }
+
+    #[test]
+    fn colony_mcp_verbs_auto_allow_readonly_and_defer_apply_to_server_confirm_id() {
+        assert_eq!(
+            classify_tool_safety("web_search", &json!({"query": "rust"}), ApprovalMode::Ask),
+            SafetyVerdict::AutoAllow
+        );
+        assert_eq!(
+            classify_tool_safety(
+                "web_read",
+                &json!({"target": "search:1"}),
+                ApprovalMode::Ask
+            ),
+            SafetyVerdict::AutoAllow
+        );
+        assert_eq!(
+            classify_tool_safety("hadron_watch", &json!({"run_id": "abc"}), ApprovalMode::Ask),
+            SafetyVerdict::AutoAllow
+        );
+        // `apply: true` must preflight to `hadron-mcp` so server returns the `confirm_id` preview once.
+        assert_eq!(
+            classify_tool_safety(
+                "hadron_dispatch",
+                &json!({"goal": "fix bug", "apply": true}),
+                ApprovalMode::Ask
+            ),
+            SafetyVerdict::AutoAllow
+        );
     }
 
     #[test]

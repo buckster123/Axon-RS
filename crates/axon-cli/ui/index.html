@@ -310,14 +310,18 @@
     function syncHeader(st) {
       appState = st;
       const cb = document.getElementById("cerebro-badge");
-      if (st.cerebro_status?.state === "connected") {
+      if (st.sidecar_badge && st.sidecar_badge.includes("c:")) {
+        cb.textContent = `mcp: ${st.sidecar_badge}`;
+        cb.className = "badge " + (st.sidecar_badge.includes("OK") ? "ok" : "warn");
+      } else if (st.cerebro_status?.state === "connected") {
         cb.textContent = `cerebro: ${st.cerebro_status.tools.length}-verb OK`;
         cb.className = "badge ok";
       } else {
         cb.textContent = `cerebro: ${st.cerebro_status?.state || "off"}`;
         cb.className = "badge warn";
       }
-      document.getElementById("budget-badge").textContent = `~${st.prompt_budget_est_tokens} tok prefix (${st.tool_names.length} tools)`;
+      const presetTag = st.tool_preset && st.tool_preset !== "minimal" ? `${st.tool_preset} · ` : "";
+      document.getElementById("budget-badge").textContent = `${presetTag}~${st.prompt_budget_est_tokens} tok prefix (${st.tool_names.length} tools)`;
       effortBtn.textContent = `effort: ${st.reasoning_effort}`;
       gateBtn.textContent = `gate: ${st.approval_mode}`;
 
@@ -580,6 +584,8 @@
               } else if (ev.type === "tool_call_completed") {
                 const args = pendingTools.get(ev.call_id) || "";
                 appendToolCard(ev.name, args, ev.full_output, ev.is_error, ev.duration_ms);
+              } else if (ev.type === "context_compacted") {
+                appendNotice(`● Compacted ${ev.evicted_turns} older turns -> anchor [#${ev.anchor_id}] (${ev.before_est_tokens} -> ~${ev.after_est_tokens} tok)`, false);
               } else if (ev.type === "error") {
                 if (activeBubble) { activeBubble.removeIfEmpty(); activeBubble = null; }
                 appendNotice(ev.message, true);

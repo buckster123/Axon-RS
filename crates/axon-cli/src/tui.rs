@@ -55,7 +55,7 @@ impl TuiViewState {
             endpoint_url: session.config().endpoint_url.clone(),
             effort: session.config().reasoning_effort,
             approval_mode: session.config().approval_mode,
-            cerebro_badge: session.cerebro_status().badge(),
+            cerebro_badge: session.sidecar_badge(),
             prefix_tokens: session.prefix_token_estimate(),
             tool_count: session.tools().len(),
             transcript: session.transcript().to_vec(),
@@ -85,6 +85,19 @@ impl TuiViewState {
                 self.scroll_from_bottom = 0;
                 self.transcript
                     .push(TranscriptItem::User { text: user_message });
+            }
+            SessionEvent::ContextCompacted {
+                anchor_id,
+                evicted_turns,
+                before_est_tokens,
+                after_est_tokens,
+            } => {
+                self.transcript.push(TranscriptItem::Notice {
+                    text: format!(
+                        "Compacted {evicted_turns} turns -> anchor [#{anchor_id}] ({before_est_tokens} -> ~{after_est_tokens} tok)"
+                    ),
+                    is_error: false,
+                });
             }
             SessionEvent::ThinkDelta { text } => {
                 self.live_thinking.push_str(&text);
@@ -179,6 +192,7 @@ enum SlashAction {
     SetMaxTokens(Option<u32>),
     SetMaxThinkChars(Option<usize>),
     SetTemp(Option<f32>),
+    Compact,
     Clear,
 }
 
@@ -206,7 +220,7 @@ impl SnapshotSync {
             endpoint_url: s.config().endpoint_url.clone(),
             effort: s.config().reasoning_effort,
             approval_mode: s.config().approval_mode,
-            cerebro_badge: s.cerebro_status().badge(),
+            cerebro_badge: s.sidecar_badge(),
             prefix_tokens: s.prefix_token_estimate(),
             tool_count: s.tools().len(),
             transcript: s.transcript().to_vec(),
@@ -336,6 +350,15 @@ pub async fn run_interactive_tui(mut session: AgentSession) -> Result<()> {
                                 format!("temperature -> {active:.2}"),
                                 false,
                             ));
+                        }
+                        SlashAction::Compact => {
+                            if session.compact_context(true, None).await.is_none() {
+                                let _ = reply_tx.send(WorkerReply::Notice(
+                                    "Nothing to compact yet (fewer than 3 complete turns)."
+                                        .to_string(),
+                                    false,
+                                ));
+                            }
                         }
                         SlashAction::Clear => {
                             session.clear_history();
@@ -538,6 +561,11 @@ fn handle_slash_command(
 
     match verb {
         "/quit" | "/exit" | "/q" => return true,
+        "/compact" => {
+            if !ui.busy {
+                let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::Compact));
+            }
+        }
         "/clear" => {
             if !ui.busy {
                 let _ = cmd_tx.send(WorkerCmd::Slash(SlashAction::Clear));
@@ -629,7 +657,7 @@ fn handle_slash_command(
         }
         "/help" => {
             ui.transcript.push(TranscriptItem::Notice {
-                text: "Commands: /model [<preset|id>] · /effort [none|low|med|high] · /think_cap [<chars>|0|auto] · /gate [auto_safe|ask|yolo] · /max [<tok>|auto] · /temp [<0..2>|auto] · /endpoint <url> · /think · /tools · /clear · /quit".to_string(),
+                text: "Commands: /model [<preset|id>] · /effort [none|low|med|high] · /think_cap [<chars>|0|auto] · /gate [auto_safe|ask|yolo] · /max [<tok>|auto] · /temp [<0..2>|auto] · /endpoint <url> · /compact · /think · /tools · /clear · /quit".to_string(),
                 is_error: false,
             });
         }
@@ -711,7 +739,11 @@ fn draw_ui(f: &mut Frame<'_>, ui: &TuiViewState) {
             ui.approval_mode.as_str(),
             Style::default().fg(Color::Yellow),
         ),
-        Span::raw(" │ cerebro:"),
+        Span::raw(if ui.cerebro_badge.contains("c:") {
+            " │ mcp:"
+        } else {
+            " │ cerebro:"
+        }),
         Span::styled(
             &ui.cerebro_badge,
             Style::default().fg(if ui.cerebro_badge.contains("OK") {

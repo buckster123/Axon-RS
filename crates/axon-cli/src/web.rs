@@ -58,6 +58,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/chat", post(handle_chat))
         .route("/api/approve", post(handle_approve))
         .route("/api/config", post(handle_config))
+        .route("/api/compact", post(handle_compact))
         .route("/api/clear", post(handle_clear))
         .with_state(state)
 }
@@ -68,10 +69,12 @@ pub async fn run_web_server(session: AgentSession, host: &str, port: u16) -> Res
         .with_context(|| format!("invalid bind address '{host}:{port}'"))?;
 
     println!(
-        "↯ Axon-RS Web UI listening on http://{addr}\n  model: {} ({})\n  cerebro: {} · prefix: ~{} tokens ({} tools)",
+        "↯ Axon-RS Web UI listening on http://{addr}\n  session: {} · preset: {} · model: {} ({})\n  mcp: {} · prefix: ~{} tokens ({} tools)",
+        session.session_id(),
+        session.config().tool_preset,
         session.config().model,
         session.config().endpoint_url,
-        session.cerebro_status().badge(),
+        session.sidecar_badge(),
         session.prefix_token_estimate(),
         session.tools().len()
     );
@@ -231,6 +234,22 @@ async fn handle_config(
         *w = snap.clone();
     }
     Json(snap).into_response()
+}
+
+async fn handle_compact(State(state): State<WebState>) -> impl IntoResponse {
+    let Ok(mut guard) = state.session.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "cannot compact while turn is streaming"})),
+        )
+            .into_response();
+    };
+    let anchor = guard.compact_context(true, None).await;
+    let snap = guard.snapshot();
+    if let Ok(mut w) = state.cached_snapshot.write() {
+        *w = snap.clone();
+    }
+    Json(json!({ "anchor_id": anchor, "state": snap })).into_response()
 }
 
 async fn handle_clear(State(state): State<WebState>) -> impl IntoResponse {

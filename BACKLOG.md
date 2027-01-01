@@ -10,8 +10,11 @@ A row gets its ✅ only when the slice is **merged, built `--release`, and verif
 - [x] **S3 — Live 10W `XDNA 2` NPU + `CerebroCortex` Field Verification (`2026-12-27`)**: Installed `~/.local/bin/axon` (`--release`), verified `~679`-token 7-tool prefix (`1,112/1,157` tokens cached via `flm_prefix_cache` `HIT`, `379–736 ms` TTFT, `36.0 tok/s` MCP tool call, `25.1–31.4 tok/s` grounded prose, `5.47%` KV occupancy) recalling `[#c3d90038]`/`[#d1c5e13b]` live across `axon run`, `axon tui --dump-tui`, and `axon serve` SSE
 - [x] **S4 — Pure-Rust `<think>` Spiral Circuit-Breaker & `Cerebro v1.4.0` Verification (`2026-12-31`)**: Effort-coupled `max_think_chars` (`0 / 1400 / 2600 / 5200`, `--max-think-chars` / `AXON_MAX_THINK_CHARS` / `/think_cap`), multi-byte UTF-8 `floor_char_boundary` clause snapper, disarm-on-output (`</think>`, visible `content`, `tool_calls`), Phase-1 socket abort + Phase-2 `"continue_final_message": true` (`temperature = 0.2`) completion with HTTP `400` upstream fallback, verified live on `:52625` / `:8888` (`dory2-loopdraft:4b`) + `cerebro-mcp --profile=slm` (`v1.4.0`)
 
-## Post-v1 Parking
+## v2 — `RFC-COLONY-2027` Multi-Sibling Colony Driver & Trajectory Harvester
 
-- **Rolling KV-Occupancy Auto-Compaction (`v1.1`)**: When `kv_token_occupancy_rate_percentage > 75%`, automatically summarize oldest turns into `cerebro_save` and compact in-memory `messages` while preserving the cached system+tools prefix.
-- **JSONL Session Resume (`axon --resume`)**: Optional `~/.local/share/axon/sessions/<id>.jsonl` transcript replay.
-- **Additional SLM-Safe Single-Verb Sidecars**: Optional read-only web-fetch / `prefrontal` search tool gated behind an explicit `--with-prefrontal` flag so the default 7-tool ~679-token ceiling stays sacred.
+- [x] **S5 — `Axon-RS v0.2.0` Colony Presets, Multi-MCP, `12k–16k` CPU KV Compaction & JSONL Harvester (`2027-01-01`)**: Session-immutable `--preset minimal | coding | research | colony` (`<= 800` minimal / `<= 1,150` 12-tool colony across `cerebro-mcp`, `hadron-mcp`, and `occipital-mcp` `--profile=slm`, plus optional `--with-prefrontal` `garden_query`), generic `confirm_id` re-invocation across all siblings, `14,336`-token CPU-side `Cerebro`-anchored KV auto-compaction (`<= 1,800` retained tail tokens, `/compact`, `POST /api/compact`), and `~/.local/share/axon/sessions/<id>.jsonl` `--resume <id|latest>` + Wave-3 `DoryAxon-Agent-4B` harvester (`28/28` workspace tests green)
+
+## Next (`RFC-COLONY-2027` Waves 2–3)
+
+- **Wave 2B — Multi-Sibling Orchestration Trace Harvesting**: Collect real `colony` trajectories (`cerebro_ask` + `web_search`/`web_read` + `hadron_dispatch`/`hadron_watch` + `confirm_id` turns) for `DoryAxon-Agent-4B` training.
+- **Wave 3 — `DoryAxon-Agent-4B` `.q4nx` NPU Deployment**: Benchmark specialized `DoryAxon-Agent-4B` (`DFlash-2`) on `:52625` against stock `dory2-loopdraft:4b`.

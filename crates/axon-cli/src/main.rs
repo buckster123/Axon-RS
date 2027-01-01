@@ -9,6 +9,7 @@ use std::{
 use anyhow::Result;
 use axon_core::{
     AgentSession, ApprovalDecision, ApprovalMode, AxonConfig, ReasoningEffort, SessionEvent,
+    ToolPreset,
 };
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
@@ -17,12 +18,32 @@ use tokio::sync::mpsc;
 #[command(
     name = "axon",
     version,
-    about = "Ultra-lean pure-Rust agent harness (TUI + Web UI) for 4B-8B NPU/edge SLMs + CerebroCortex 3-verb MCP"
+    about = "Ultra-lean pure-Rust Colony harness (TUI + Web UI + CLI) for 4B-8B NPU/edge SLMs + --profile=slm siblings"
 )]
 struct Cli {
     /// Model ID or preset alias (`dory-npu`, `bolt-npu`, `bonsai-npu`, `router-npu`, `router-vulkan`).
     #[arg(short, long, global = true)]
     model: Option<String>,
+
+    /// Session-immutable Colony tool preset (`minimal`, `coding`, `research`, `colony`).
+    #[arg(short = 'P', long, global = true)]
+    preset: Option<String>,
+
+    /// Resume a saved JSONL session (`latest` or `<session_id>`).
+    #[arg(long, global = true)]
+    resume: Option<String>,
+
+    /// Enable optional 1-verb `garden_query` tool against `prefrontald` (`127.0.0.1:7320`).
+    #[arg(long, global = true)]
+    with_prefrontal: bool,
+
+    /// Soft prompt-token threshold for CPU-anchored KV auto-compaction (`0` = disabled, default `14336`).
+    #[arg(long, global = true)]
+    compact_tokens: Option<usize>,
+
+    /// Disable persistent `~/.local/share/axon/sessions/<id>.jsonl` session logging.
+    #[arg(long, global = true)]
+    no_session_log: bool,
 
     /// OpenAI-compatible `/v1` endpoint URL (default `http://127.0.0.1:52625/v1`).
     #[arg(long, global = true)]
@@ -55,6 +76,14 @@ struct Cli {
     /// Disable spawning `cerebro-mcp --profile=slm`.
     #[arg(long, global = true)]
     no_cerebro: bool,
+
+    /// Explicit path to `hadron-mcp` binary (`--profile=slm`).
+    #[arg(long, global = true)]
+    hadron_bin: Option<PathBuf>,
+
+    /// Explicit path to `occipital-mcp` binary (`--profile=slm`).
+    #[arg(long, global = true)]
+    occipital_bin: Option<PathBuf>,
 
     /// Optional explicit `config.toml` path.
     #[arg(long, global = true)]
@@ -105,7 +134,20 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let mut cfg = AxonConfig::load(cli.config.as_deref())?;
+    let preset_overridden = cli.preset.is_some() || cli.with_prefrontal;
 
+    if let Some(ref p) = cli.preset {
+        cfg.tool_preset = p.parse::<ToolPreset>().map_err(anyhow::Error::msg)?;
+    }
+    if cli.with_prefrontal {
+        cfg.with_prefrontal = true;
+    }
+    if let Some(ct) = cli.compact_tokens {
+        cfg.soft_compact_tokens = ct;
+    }
+    if cli.no_session_log {
+        cfg.session_log_dir = None;
+    }
     if let Some(ref url) = cli.endpoint {
         cfg.endpoint_url = url.trim().trim_end_matches('/').to_string();
     }
@@ -136,7 +178,15 @@ async fn main() -> Result<()> {
     if cli.no_cerebro {
         cfg.cerebro_enabled = false;
     }
+    if let Some(hb) = cli.hadron_bin {
+        cfg.hadron_mcp_bin = hb;
+    }
+    if let Some(ob) = cli.occipital_bin {
+        cfg.occipital_mcp_bin = ob;
+    }
     cfg.normalize_paths();
+
+    let resume_target = cli.resume.clone();
 
     match cli.command.unwrap_or(Commands::Tui {
         dump_tui: None,
@@ -148,7 +198,8 @@ async fn main() -> Result<()> {
             width,
             height,
         } => {
-            let mut session = AgentSession::boot(cfg).await;
+            let mut session =
+                boot_or_resume(cfg, resume_target.as_deref(), preset_overridden).await?;
             if let Some(prompt) = opt_prompt
                 && !prompt.trim().is_empty()
             {
@@ -157,7 +208,6 @@ async fn main() -> Result<()> {
                 tokio::spawn(async move {
                     while let Some(ev) = rx.recv().await {
                         if let SessionEvent::ApprovalRequired { approval } = ev {
-                            // Headless dump auto-denies mutating commands that weren't AutoSafe.
                             approvals.resolve(Some(&approval.approval_id), ApprovalDecision::Deny);
                         }
                     }
@@ -170,30 +220,45 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Tui { dump_tui: None, .. } => {
-            let session = AgentSession::boot(cfg).await;
+            let session = boot_or_resume(cfg, resume_target.as_deref(), preset_overridden).await?;
             tui::run_interactive_tui(session).await
         }
         Commands::Serve { host, port } => {
-            let session = AgentSession::boot(cfg).await;
+            let session = boot_or_resume(cfg, resume_target.as_deref(), preset_overridden).await?;
             web::run_web_server(session, &host, port).await
         }
         Commands::Run { prompt, yes } => {
             if yes {
                 cfg.approval_mode = ApprovalMode::Yolo;
             }
-            let mut session = AgentSession::boot(cfg).await;
+            let mut session =
+                boot_or_resume(cfg, resume_target.as_deref(), preset_overridden).await?;
             run_oneshot_cli(&mut session, &prompt).await
         }
     }
 }
 
+async fn boot_or_resume(
+    cfg: AxonConfig,
+    resume_target: Option<&str>,
+    preset_overridden: bool,
+) -> Result<AgentSession> {
+    if let Some(target) = resume_target {
+        AgentSession::resume(cfg, target, preset_overridden).await
+    } else {
+        Ok(AgentSession::boot(cfg).await)
+    }
+}
+
 async fn run_oneshot_cli(session: &mut AgentSession, prompt: &str) -> Result<()> {
     eprintln!(
-        "↯ axon {} · model:{} · effort:{} · cerebro:{} · prefix:~{} tok ({} tools)",
+        "↯ axon {} · id:{} · preset:{} · model:{} · effort:{} · mcp:{} · prefix:~{} tok ({} tools)",
         axon_core::VERSION,
+        session.session_id(),
+        session.config().tool_preset,
         session.config().model,
         session.config().reasoning_effort,
-        session.cerebro_status().badge(),
+        session.sidecar_badge(),
         session.prefix_token_estimate(),
         session.tools().len()
     );
@@ -207,6 +272,16 @@ async fn run_oneshot_cli(session: &mut AgentSession, prompt: &str) -> Result<()>
         let mut printed_text = false;
         while let Some(ev) = rx.recv().await {
             match ev {
+                SessionEvent::ContextCompacted {
+                    anchor_id,
+                    evicted_turns,
+                    before_est_tokens,
+                    after_est_tokens,
+                } => {
+                    eprintln!(
+                        "\x1b[33m  ● compacted {evicted_turns} turns -> anchor [#{anchor_id}] ({before_est_tokens} -> ~{after_est_tokens} tok)\x1b[0m"
+                    );
+                }
                 SessionEvent::ThinkDelta { text } => {
                     if !in_think {
                         eprint!("\x1b[2m[think] ");
