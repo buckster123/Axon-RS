@@ -18,7 +18,7 @@ Siblings: `../CerebroCortex-RS` (`cerebro-mcp --profile=slm` 3-verb memory) · `
 
 ## 1. What This Is
 
-`Axon-RS` (`v0.2.0`) gives small local reasoning models (`4B`–`8B`) an interactive coding, web-research, background-accelerator, and cognitive-memory harness without drowning their prefill budget or context window in 15,000-token frontier prompts. A single `axon` binary exposes a `ratatui` terminal chat TUI (`axon` / `axon tui`), a zero-build dark-terminal Web UI (`axon serve` on `127.0.0.1:7380`), and headless execution (`axon run` / `--dump-tui` / `--resume`) over `axon-core`.
+`Axon-RS` (`v0.2.1`) gives small local reasoning models (`4B`–`8B`) an interactive coding, web-research, background-accelerator, and cognitive-memory harness without drowning their prefill budget or context window in 15,000-token frontier prompts. A single `axon` binary exposes a `ratatui` terminal chat TUI (`axon` / `axon tui`), a zero-build dark-terminal Web UI (`axon serve` on `127.0.0.1:7380`), and headless execution (`axon run` / `--dump-tui` / `--resume`) over `axon-core`.
 
 ```text
 crates/
@@ -29,7 +29,7 @@ scripts/
 docs/CHARTER.md     # Binding decisions D1-D10, scope fence, phases
 docs/design.md      # Pinned SLM preset contracts, SSE wire, multi-MCP stdio, KV compaction & JSONL harvester
 docs/gotchas.md     # Failure-earned invariant ledger — grep BEFORE touching a subsystem
-BACKLOG.md          # Slice ledger S0-S5 + Wave-2/3 roadmap
+BACKLOG.md          # Slice ledger S0-S6 + Wave-2/3 roadmap
 ```
 
 ---
@@ -71,6 +71,6 @@ axon --preset colony serve --port 7380
 | [`docs/CHARTER.md`](docs/CHARTER.md) | **Binding decisions `D1`–`D10`, scope fence, phases** |
 | [`docs/design.md`](docs/design.md) | **Pinned Colony preset contracts, SSE wire, multi-MCP stdio, KV compaction & JSONL harvester** |
 | [`docs/gotchas.md`](docs/gotchas.md) | **Failure-earned invariant ledger — grep first** |
-| [`BACKLOG.md`](BACKLOG.md) | **Slice ledger `S0`–`S5` and Wave-2/3 roadmap** |
+| [`BACKLOG.md`](BACKLOG.md) | **Slice ledger `S0`–`S6` and Wave-2/3 roadmap** |
 
 All Cerebro development calls use **`agent_id="FORGE"`** (runtime user sessions inside `axon` default to **`agent_id="AXON"`**). Keep this file under ~150 lines / 10 KB and sync `docs/CHARTER.md`, `docs/design.md`, and `docs/gotchas.md` in the same PR as any behavior change.

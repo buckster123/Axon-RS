@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{fs, process::Command, time::timeout};
 
-use crate::config::ApprovalMode;
+use crate::{config::ApprovalMode, llm::ToolCallSpec};
 
 pub const MAX_BASH_OUTPUT_BYTES: usize = 8 * 1024;
 pub const MAX_READ_FILE_BYTES: usize = 12 * 1024;
@@ -709,9 +709,166 @@ pub fn preview_one_line(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Coerce a raw XML `<parameter=k>v</parameter>` string according to the target property's
+/// JSON Schema `"type"` (`"integer"`, `"number"`, `"boolean"`, `"object"`, `"array"`, or `"string"`).
+pub fn coerce_xml_param_value(raw_val: &str, prop_schema: Option<&Value>) -> Value {
+    let trimmed = raw_val.trim();
+    let expected_type = prop_schema
+        .and_then(|p| p.get("type"))
+        .and_then(Value::as_str);
+
+    match expected_type {
+        Some("integer") => {
+            if let Ok(i) = trimmed.parse::<i64>() {
+                return Value::Number(i.into());
+            }
+            if let Ok(u) = trimmed.parse::<u64>() {
+                return Value::Number(u.into());
+            }
+        }
+        Some("number") => {
+            if let Ok(f) = trimmed.parse::<f64>()
+                && let Some(num) = serde_json::Number::from_f64(f)
+            {
+                return Value::Number(num);
+            }
+        }
+        Some("boolean") => match trimmed.to_ascii_lowercase().as_str() {
+            "true" => return Value::Bool(true),
+            "false" => return Value::Bool(false),
+            _ => {}
+        },
+        Some("object" | "array") => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                return parsed;
+            }
+        }
+        _ => {}
+    }
+
+    Value::String(trimmed.to_string())
+}
+
+fn extract_xml_parameter_pairs(mut rest: &str) -> Vec<(String, String)> {
+    let mut recovered = Vec::new();
+    while let Some(lt) = rest.find('<') {
+        let after_lt = rest[lt + 1..].trim_start();
+        if let Some(after_kw) = after_lt.strip_prefix("parameter=")
+            && let Some(gt) = after_kw.find('>')
+        {
+            let key = after_kw[..gt].trim().to_string();
+            let val_region = &after_kw[gt + 1..];
+            let end = find_xml_closing_or_next_tag(val_region);
+            let extracted_val = val_region[..end].trim().to_string();
+            if !key.is_empty() && !extracted_val.is_empty() {
+                recovered.push((key, extracted_val));
+            }
+            rest = &val_region[end..];
+        } else if let Some(gt) = after_lt.find('>') {
+            rest = &after_lt[gt + 1..];
+        } else {
+            break;
+        }
+    }
+    recovered
+}
+
+fn find_xml_closing_or_next_tag(val_region: &str) -> usize {
+    let mut search_from = 0usize;
+    while let Some(rel_lt) = val_region[search_from..].find('<') {
+        let idx = search_from + rel_lt;
+        let after_lt = val_region[idx + 1..].trim_start();
+        if after_lt.starts_with("/parameter>")
+            || after_lt.starts_with("/ parameter>")
+            || after_lt.starts_with("parameter=")
+            || after_lt.starts_with("/function>")
+            || after_lt.starts_with("/ function>")
+            || after_lt.starts_with("/tool_call>")
+            || after_lt.starts_with("/ tool_call>")
+        {
+            return idx;
+        }
+        search_from = idx + 1;
+    }
+    val_region.len()
+}
+
+fn find_leaked_xml_tool_tail_start(content: &str) -> Option<usize> {
+    let mut search_from = 0usize;
+    while let Some(rel_lt) = content[search_from..].find('<') {
+        let idx = search_from + rel_lt;
+        let after_lt = content[idx + 1..].trim_start();
+        let is_tool_xml_tag = (after_lt.starts_with("parameter=") && after_lt.contains('>'))
+            || after_lt.starts_with("/parameter>")
+            || after_lt.starts_with("/ parameter>")
+            || after_lt.starts_with("/function>")
+            || after_lt.starts_with("/ function>")
+            || after_lt.starts_with("/tool_call>")
+            || after_lt.starts_with("/ tool_call>");
+        if is_tool_xml_tag {
+            return Some(idx);
+        }
+        search_from = idx + 1;
+    }
+    None
+}
+
+/// Rescue trailing `<parameter=k>v</parameter>...</function></tool_call>` orphans leaked by
+/// `FastFlowLM` (`DFlash-2`) into `turn.content` back into the last `ToolCallSpec.function.arguments`
+/// (coerced via `ToolSchema` `properties[k]["type"]`) and strip the consumed XML tail out of
+/// `content` before pushing to `messages`, `transcript`, or `<session_id>.jsonl` (`MSG-070` Guard 2).
+pub fn rescue_leaked_xml_tool_params(
+    content: &str,
+    tool_calls: &mut [ToolCallSpec],
+    tools: &[ToolSchema],
+) -> String {
+    if tool_calls.is_empty() || !content.contains('<') {
+        return content.to_string();
+    }
+    let Some(leak_start) = find_leaked_xml_tool_tail_start(content) else {
+        return content.to_string();
+    };
+
+    let leaked_tail = &content[leak_start..];
+    let recovered_pairs = extract_xml_parameter_pairs(leaked_tail);
+
+    if let Some(last_tc) = tool_calls.last_mut() {
+        let prop_schemas = tools
+            .iter()
+            .find(|t| t.function.name == last_tc.function.name)
+            .and_then(|t| t.function.parameters.get("properties"))
+            .and_then(Value::as_object);
+
+        let base_val = if last_tc.function.arguments.trim().is_empty() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_str::<Value>(&last_tc.function.arguments)
+                .unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
+        };
+        let mut sanitized = sanitize_slm_tool_args_with_schema(base_val, prop_schemas);
+        if let Some(obj) = sanitized.as_object_mut() {
+            for (k, raw_v) in recovered_pairs {
+                let prop_schema = prop_schemas.and_then(|m| m.get(&k));
+                let typed_val = coerce_xml_param_value(&raw_v, prop_schema);
+                obj.entry(k).or_insert(typed_val);
+            }
+            last_tc.function.arguments = Value::Object(obj.clone()).to_string();
+        }
+    }
+
+    content[..leak_start].trim_end().to_string()
+}
+
 /// Repair Qwen3/Dory2 XML `<parameter=...>` / `< parameter=...>` spillover inside JSON string
 /// values when an upstream server's XML->JSON tool converter misses whitespace after `<`.
-pub fn sanitize_slm_tool_args(mut args: Value) -> Value {
+pub fn sanitize_slm_tool_args(args: Value) -> Value {
+    sanitize_slm_tool_args_with_schema(args, None)
+}
+
+pub fn sanitize_slm_tool_args_with_schema(
+    mut args: Value,
+    prop_schemas: Option<&serde_json::Map<String, Value>>,
+) -> Value {
     let Some(obj) = args.as_object_mut() else {
         return args;
     };
@@ -720,39 +877,22 @@ pub fn sanitize_slm_tool_args(mut args: Value) -> Value {
         let Some(s) = val.as_str() else {
             continue;
         };
-        let Some(cut) = s.find("</parameter>") else {
+        let cut = s.find("</parameter>").or_else(|| s.find("</ parameter>"));
+        let Some(cut) = cut else {
             continue;
         };
         let clean_head = s[..cut].trim().to_string();
-        let mut rest = &s[cut + "</parameter>".len()..];
-
-        // Recover any trailing `<parameter=name>val` or `< parameter=name>val` pairs.
-        while let Some(lt) = rest.find('<') {
-            let after_lt = rest[lt + 1..].trim_start();
-            if let Some(after_kw) = after_lt.strip_prefix("parameter=")
-                && let Some(gt) = after_kw.find('>')
-            {
-                let key = after_kw[..gt].trim().to_string();
-                let val_region = &after_kw[gt + 1..];
-                let end = val_region
-                    .find("</parameter>")
-                    .or_else(|| val_region.find('<'))
-                    .unwrap_or(val_region.len());
-                let extracted_val = val_region[..end].trim().to_string();
-                if !key.is_empty() && !extracted_val.is_empty() {
-                    recovered.push((key, extracted_val));
-                }
-                rest = &val_region[end..];
-            } else if let Some(gt) = after_lt.find('>') {
-                rest = &after_lt[gt + 1..];
-            } else {
-                break;
-            }
-        }
+        let after_close = s[cut..]
+            .find('>')
+            .map_or(s.len(), |rel_gt| cut + rel_gt + 1);
+        let rest = &s[after_close..];
+        recovered.extend(extract_xml_parameter_pairs(rest));
         *val = Value::String(clean_head);
     }
     for (k, v) in recovered {
-        obj.entry(k).or_insert(Value::String(v));
+        let prop_schema = prop_schemas.and_then(|m| m.get(&k));
+        let typed = coerce_xml_param_value(&v, prop_schema);
+        obj.entry(k).or_insert(typed);
     }
     args
 }
@@ -868,5 +1008,70 @@ mod tests {
             "What are the Dory2.0-4B-NPU2 XDNA 2 speeds?"
         );
         assert_eq!(fixed["detail"], "concise");
+    }
+
+    #[test]
+    fn rescues_and_strips_leaked_xml_parameter_tail_from_turn_content() {
+        use crate::llm::ToolCallFunction;
+
+        let schemas = builtin_tool_schemas();
+        // Exact captured `axon-cf0c525f` `FastFlowLM` `DFlash-2` XML tail leak into `turn.content`:
+        let mut tool_calls = vec![ToolCallSpec {
+            id: "call_read_1".to_string(),
+            kind: "function".to_string(),
+            function: ToolCallFunction {
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"GEMINI.md","start_line":1}"#.to_string(),
+            },
+        }];
+        let leaked_content = "\n<parameter=end_line>\n12\n</parameter>\n</function>\n</tool_call>";
+
+        let cleaned = rescue_leaked_xml_tool_params(leaked_content, &mut tool_calls, &schemas);
+        assert_eq!(
+            cleaned, "",
+            "consumed XML tail must be stripped completely from assistant content"
+        );
+
+        let parsed_args: Value =
+            serde_json::from_str(&tool_calls[0].function.arguments).expect("valid JSON args");
+        assert_eq!(parsed_args["path"], "GEMINI.md");
+        assert_eq!(parsed_args["start_line"], 1);
+        assert_eq!(
+            parsed_args["end_line"], 12,
+            "end_line must be coerced to integer 12 via read_file ToolSchema"
+        );
+
+        // Preamble prose before a leaked `< parameter=...>` tail is preserved while XML is stripped.
+        let mut dispatch_calls = vec![ToolCallSpec {
+            id: "call_hd_1".to_string(),
+            kind: "function".to_string(),
+            function: ToolCallFunction {
+                name: "hadron_dispatch".to_string(),
+                arguments: r#"{"goal":"fix race"}"#.to_string(),
+            },
+        }];
+        let hadron_schemas = vec![ToolSchema {
+            kind: "function".to_string(),
+            function: FunctionSchema {
+                name: "hadron_dispatch".to_string(),
+                description: "Dispatch Hadron run".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "goal": { "type": "string" },
+                        "apply": { "type": "boolean" }
+                    }
+                }),
+            },
+        }];
+        let cleaned_with_prose = rescue_leaked_xml_tool_params(
+            "Dispatching dry-run check first.\n< parameter=apply>\nfalse\n</ parameter>\n</function>\n</tool_call>",
+            &mut dispatch_calls,
+            &hadron_schemas,
+        );
+        assert_eq!(cleaned_with_prose, "Dispatching dry-run check first.");
+        let hd_args: Value = serde_json::from_str(&dispatch_calls[0].function.arguments).unwrap();
+        assert_eq!(hd_args["goal"], "fix race");
+        assert_eq!(hd_args["apply"], Value::Bool(false));
     }
 }

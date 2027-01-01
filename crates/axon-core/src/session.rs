@@ -29,7 +29,8 @@ use crate::{
     tools::{
         SafetyVerdict, ToolExecResult, ToolSchema, builtin_tool_schemas, classify_tool_safety,
         execute_builtin_tool, execute_prefrontal_query, is_builtin_tool, prefrontal_tool_schema,
-        preview_one_line, sanitize_slm_tool_args, truncate_head_tail,
+        preview_one_line, rescue_leaked_xml_tool_params, sanitize_slm_tool_args_with_schema,
+        truncate_head_tail,
     },
 };
 
@@ -1009,7 +1010,7 @@ impl AgentSession {
                 )
                 .await;
 
-            let turn = match stream_res {
+            let mut turn = match stream_res {
                 Ok(out) => out,
                 Err(err) => {
                     let msg = format!("{err:#}");
@@ -1031,6 +1032,11 @@ impl AgentSession {
                     return;
                 }
             };
+
+            // Rescue & strip any trailing `<parameter=k>v</parameter>...</tool_call>` XML orphans
+            // leaked by `FastFlowLM` `DFlash-2` into `turn.content` (`MSG-070` Guard 2).
+            turn.content =
+                rescue_leaked_xml_tool_params(&turn.content, &mut turn.tool_calls, &self.tools);
 
             self.last_telemetry = Some(turn.telemetry.clone());
             let _ = events.send(SessionEvent::TurnTelemetry {
@@ -1244,8 +1250,14 @@ impl AgentSession {
         events: &mpsc::UnboundedSender<SessionEvent>,
     ) -> (ToolExecResult, Option<ApprovalHarvestRecord>) {
         let name = tc.function.name.as_str();
+        let prop_schemas = self
+            .tools
+            .iter()
+            .find(|t| t.function.name == name)
+            .and_then(|t| t.function.parameters.get("properties"))
+            .and_then(Value::as_object);
         let args: Value = match serde_json::from_str(&tc.function.arguments) {
-            Ok(v) => sanitize_slm_tool_args(v),
+            Ok(v) => sanitize_slm_tool_args_with_schema(v, prop_schemas),
             Err(err) => {
                 let _ = events.send(SessionEvent::ToolCallRequested {
                     call_id: tc.id.clone(),
