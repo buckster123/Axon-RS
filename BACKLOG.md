@@ -13,6 +13,7 @@ A row gets its ✅ only when the slice is **merged, built `--release`, and verif
 ## v2 — `RFC-COLONY-2027` Multi-Sibling Colony Driver & Trajectory Harvester
 
 - [x] **S5 — `Axon-RS v0.2.0` Colony Presets, Multi-MCP, `12k–16k` CPU KV Compaction & JSONL Harvester (`2027-01-01`)**: Session-immutable `--preset minimal | coding | research | colony` (`<= 800` minimal / `<= 1,150` 12-tool colony across `cerebro-mcp`, `hadron-mcp`, and `occipital-mcp` `--profile=slm`, plus optional `--with-prefrontal` `garden_query`), generic `confirm_id` re-invocation across all siblings, `14,336`-token CPU-side `Cerebro`-anchored KV auto-compaction (`<= 1,800` retained tail tokens, `/compact`, `POST /api/compact`), and `~/.local/share/axon/sessions/<id>.jsonl` `--resume <id|latest>` + Wave-3 `DoryAxon-Agent-4B` harvester (`28/28` workspace tests green)
+- [x] **S6 — `Axon-RS v0.2.1` Wave-2B Causal Recovery Linkage & `DFlash-2` XML Tail Rescue (`2027-01-01`, `MSG-070` Guards 1 & 2)**: Cross-step (`recovery_step_idx > error_step_idx`) + same-`tool_family` (`workspace`, `cerebro`, `hadron`, `occipital`, `prefrontal`) causal scoping on `link_turn_error_recoveries`, plus schema-typed `rescue_leaked_xml_tool_params` rescuing & stripping trailing `FastFlowLM` `DFlash-2` `<parameter=k>v</parameter>...</tool_call>` orphans from `turn.content` before transcript, `messages`, tool dispatch, and JSONL harvest (`30/30` workspace tests green)
 
 ## Next (`RFC-COLONY-2027` Waves 2–3)
 

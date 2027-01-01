@@ -252,17 +252,57 @@ impl SessionHarvester {
     }
 }
 
-/// Link sequential failed tool calls to the first subsequent successful tool call in the same turn.
+/// Canonical tool-family label used to scope cross-step error->recovery linkage (`MSG-070` Guard 1).
+///
+/// Prevents a successful call in one Colony domain (e.g. `cerebro_ask`) or in the same parallel
+/// assistant batch from falsely claiming recovery credit for an unrelated failure (e.g. `hadron_dispatch`).
+pub fn tool_family(name: &str) -> &str {
+    if name.starts_with("cerebro_") {
+        "cerebro"
+    } else if name.starts_with("hadron_") {
+        "hadron"
+    } else if name.starts_with("web_") {
+        "occipital"
+    } else if name == "garden_query" {
+        "prefrontal"
+    } else if matches!(name, "read_file" | "write_file" | "edit_file" | "bash") {
+        "workspace"
+    } else {
+        name
+    }
+}
+
+/// Link failed tool calls to the first causally subsequent (`recovery_step > error_step`)
+/// successful tool call within the **same tool family** (`MSG-070` Guard 1).
+///
+/// Parallel tool calls emitted inside the same assistant batch (`recovery_step == error_step`)
+/// occur *before* the `role: "tool"` error result enters `messages` and therefore never link.
 pub fn link_turn_error_recoveries(steps: &mut [StepHarvestRecord]) {
-    let mut open_failed_call_id: Option<String> = None;
-    for step in steps.iter_mut() {
+    struct PendingError {
+        family: String,
+        step_idx: usize,
+        call_id: String,
+    }
+
+    let mut open_errors: Vec<PendingError> = Vec::new();
+
+    for (step_idx, step) in steps.iter_mut().enumerate() {
         for call in step.tool_results.iter_mut() {
+            let fam = tool_family(&call.name);
             if call.is_error {
-                if open_failed_call_id.is_none() {
-                    open_failed_call_id = Some(call.call_id.clone());
+                if !open_errors.iter().any(|e| e.family == fam) {
+                    open_errors.push(PendingError {
+                        family: fam.to_string(),
+                        step_idx,
+                        call_id: call.call_id.clone(),
+                    });
                 }
-            } else if let Some(failed_id) = open_failed_call_id.take() {
-                call.recovered_from_error_call_id = Some(failed_id);
+            } else if let Some(pos) = open_errors
+                .iter()
+                .position(|e| e.family == fam && step_idx > e.step_idx)
+            {
+                let err = open_errors.remove(pos);
+                call.recovered_from_error_call_id = Some(err.call_id);
             }
         }
     }
@@ -480,5 +520,89 @@ mod tests {
         assert_eq!(records.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_linkage_enforces_cross_step_causality_and_matching_tool_family() {
+        let mk_call = |call_id: &str, name: &str, is_error: bool| ToolCallHarvestRecord {
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            arguments_json: "{}".to_string(),
+            output: if is_error { "error" } else { "ok" }.to_string(),
+            is_error,
+            duration_ms: 1,
+            recovered_from_error_call_id: None,
+            approval: None,
+        };
+
+        // Step 1: parallel assistant batch where `read_file` fails (`ws_err`) alongside two
+        // concurrent calls (`bash` in same family + `cerebro_ask` in different family), plus a
+        // `hadron_dispatch` failure (`hadron_err`).
+        // Step 2: `cerebro_save` succeeds (wrong family — must NOT claim `ws_err` or `hadron_err`),
+        // then `edit_file` succeeds (same `"workspace"` family in a strictly later step -> claims `ws_err`).
+        // Step 3: `hadron_watch` succeeds (same `"hadron"` family in a later step -> claims `hadron_err`).
+        let mut steps = vec![
+            StepHarvestRecord {
+                step_index: 1,
+                reasoning: String::new(),
+                think_circuit_broken: false,
+                assistant_content: String::new(),
+                finish_reason: Some("tool_calls".to_string()),
+                raw_tool_calls: Vec::new(),
+                tool_results: vec![
+                    mk_call("ws_err", "read_file", true),
+                    mk_call("ws_same_step_ok", "bash", false),
+                    mk_call("cerebro_same_step_ok", "cerebro_ask", false),
+                    mk_call("hadron_err", "hadron_dispatch", true),
+                ],
+                telemetry: TurnTelemetry::default(),
+            },
+            StepHarvestRecord {
+                step_index: 2,
+                reasoning: String::new(),
+                think_circuit_broken: false,
+                assistant_content: String::new(),
+                finish_reason: Some("tool_calls".to_string()),
+                raw_tool_calls: Vec::new(),
+                tool_results: vec![
+                    mk_call("cerebro_step2_ok", "cerebro_save", false),
+                    mk_call("ws_step2_ok", "edit_file", false),
+                ],
+                telemetry: TurnTelemetry::default(),
+            },
+            StepHarvestRecord {
+                step_index: 3,
+                reasoning: String::new(),
+                think_circuit_broken: false,
+                assistant_content: "Done".to_string(),
+                finish_reason: Some("stop".to_string()),
+                raw_tool_calls: Vec::new(),
+                tool_results: vec![mk_call("hadron_step3_ok", "hadron_watch", false)],
+                telemetry: TurnTelemetry::default(),
+            },
+        ];
+
+        link_turn_error_recoveries(&mut steps);
+
+        // Same-step sibling calls must NEVER claim causal recovery before seeing the tool error.
+        assert_eq!(steps[0].tool_results[1].recovered_from_error_call_id, None);
+        assert_eq!(steps[0].tool_results[2].recovered_from_error_call_id, None);
+
+        // Cross-step unrelated tool family (`cerebro_save`) must NOT consume workspace/hadron errors.
+        assert_eq!(steps[1].tool_results[0].recovered_from_error_call_id, None);
+
+        // Cross-step matching families link cleanly to their respective prior errors.
+        assert_eq!(
+            steps[1].tool_results[1]
+                .recovered_from_error_call_id
+                .as_deref(),
+            Some("ws_err")
+        );
+        assert_eq!(
+            steps[2].tool_results[0]
+                .recovered_from_error_call_id
+                .as_deref(),
+            Some("hadron_err")
+        );
     }
 }

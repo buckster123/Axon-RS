@@ -71,7 +71,7 @@ Splicing early turns out of `messages` keeps `messages[0]` (`system`) + `tools` 
 Each session writes tagged newline-delimited JSON records (`record = "header" | "compaction" | "turn"`) to `~/.local/share/axon/sessions/<session_id>.jsonl`:
 - `header`: `session_id`, `created_at_unix_ms`, `tool_preset`, `with_prefrontal`, `model`, `endpoint_url`, `workspace_root`, `sidecars`, `tool_names`, `tools_sha256` (pure-Rust FIPS-180-4 SHA-256 over `system_prompt + "\n" + tools_json`), `estimated_prefix_tokens`.
 - `compaction`: `timestamp_unix_ms`, `anchor_id`, `evicted_turns`, `before_est_tokens`, `after_est_tokens`, `digest`.
-- `turn`: `turn_index`, `user_prompt`, `compaction_anchor_id`, `steps` (`reasoning`, `think_circuit_broken`, `assistant_content`, `raw_tool_calls`, `tool_results` with `recovered_from_error_call_id` + `approval`, `telemetry`), `turn_error`.
+- `turn`: `turn_index`, `user_prompt`, `compaction_anchor_id`, `steps` (`reasoning`, `think_circuit_broken`, `assistant_content` stripped of any `FastFlowLM` `DFlash-2` `<parameter=...>` XML tail leaks via `rescue_leaked_xml_tool_params`, `raw_tool_calls`, `tool_results` with causally scoped `recovery_step_idx > error_step_idx` + same-`tool_family` `recovered_from_error_call_id` + `approval`, `telemetry`), `turn_error`.
 - `axon --resume <session_id|latest>` restores `header.tool_preset` (unless `--preset` was explicitly passed), replays compactions + turns into `messages` and `transcript`, and appends subsequent turns to the same JSONL log.
 
 ---
