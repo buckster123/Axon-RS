@@ -5,184 +5,85 @@
 ## 1. Scope
 
 Covers:
-1. Configuration (`~/.config/axon/config.toml` + `AXON_*` environment overrides + built-in SLM presets).
-2. The static prefix-cache-friendly system prompt + 7-tool schema contract (`<= 800` tokens total).
-3. Reasoning-effort coupled sampling (`ReasoningEffort` $\rightarrow$ `SamplingParams`).
-4. Upstream OpenAI / `FastFlowLM` `/v1/chat/completions` streaming SSE & fallback `<tool_call>` parsing + NPU telemetry extraction.
-5. Child `cerebro-mcp --profile=slm` JSON-RPC 2.0 stdio lifecycle & `confirm_id` challenge detection.
-6. Approval policy (`ApprovalMode`: `Ask`, `AutoSafe`, `Yolo`) and `SessionEvent` state machine.
+1. Configuration (`~/.config/axon/config.toml` + `[mcp.servers.<name>]` + `AXON_*` env overrides + model & Colony tool presets).
+2. Session-immutable system prompt + `--profile=slm` Colony tool presets (`minimal <= 800` tok, `colony <= 1,150` tok).
+3. Reasoning-effort coupled sampling (`ReasoningEffort` $\rightarrow$ `SamplingParams`) and `<think>` spiral circuit-breaker.
+4. Multi-server `--profile=slm` JSON-RPC 2.0 stdio lifecycle & generic `confirm_id` two-phase confirmation.
+5. `12k–16k` CPU-anchored KV auto-compaction (`plan_cpu_compaction`).
+6. Persistent JSONL trajectory harvester (`~/.local/share/axon/sessions/<id>.jsonl`) & `axon --resume`.
 7. `axon serve` (`axum 0.8`) HTTP + SSE API surface (`127.0.0.1:7380`).
 
-Explicitly excludes model hosting, weight quantization, and raw 67-tool `CerebroCortex` administration.
-
 ---
 
-## 2. Configuration & Model Presets (`axon_core::config`)
+## 2. Configuration, Model Presets & Colony Tool Presets (`axon_core::config`)
 
-`AxonConfig` implements `Default` manually (never `#[derive(Default)]` alongside `#[serde(default = "...")]`).
+`AxonConfig` implements `Default` manually (never `#[derive(Default)]` alongside non-empty field defaults).
 
-| Field | Env Override | Default | Purpose |
+| Field | Env / CLI Override | Default | Purpose |
 |---|---|---|---|
-| `endpoint_url` | `AXON_ENDPOINT_URL` | `"http://127.0.0.1:52625/v1"` | OpenAI-compatible base URL (`FastFlowLM` `:52625` default; auto-falls back to `ApexRouter` `:8888` on probe when configured) |
-| `api_key` | `AXON_API_KEY` | `None` (env-only, `#[serde(skip_serializing)]`) | Optional Bearer token; never written back to TOML or echoed |
-| `model` | `AXON_MODEL` | `"dory2-loopdraft:4b"` | Active model identifier |
-| `reasoning_effort` | `AXON_REASONING_EFFORT` | `"none"` | `"none"` \| `"low"` \| `"medium"` \| `"high"` |
-| `approval_mode` | `AXON_APPROVAL_MODE` | `"auto_safe"` | `"ask"` \| `"auto_safe"` \| `"yolo"` |
-| `workspace_root` | `AXON_WORKSPACE` | current working directory | Canonicalized root confining `read_file`, `write_file`, `edit_file`, and default `bash` `cwd` |
-| `cerebro_mcp_bin` | `AXON_CEREBRO_BIN` | `"~/.local/bin/cerebro-mcp"` (fallback `PATH` `cerebro-mcp`) | Path to `cerebro-mcp` binary invoked with `--profile=slm` |
-| `cerebro_data_dir` | `CEREBRO_DATA_DIR` | `None` (inherits env) | Optional override passed through to `cerebro-mcp` child process |
-| `cerebro_enabled` | `AXON_CEREBRO_ENABLED` | `true` | Spawn `cerebro-mcp --profile=slm` on session boot |
-| `agent_id` | `AXON_AGENT_ID` | `"AXON"` | Default `agent_id` stamped onto `cerebro_*` calls |
-| `max_tool_steps` | `AXON_MAX_STEPS` | `12` | Per-user-turn tool loop ceiling preventing runaway SLM loops |
-| `bash_timeout_secs` | `AXON_BASH_TIMEOUT` | `30` | Hard wall-clock timeout per `bash` invocation |
-| `max_think_chars_override` | `AXON_MAX_THINK_CHARS` | `None` (effort default) | Optional `<think>` char cap override (`0` / `"off"` = unlimited; `"auto"` = effort default) |
+| `endpoint_url` | `AXON_ENDPOINT_URL` / `--endpoint` | `"http://127.0.0.1:52625/v1"` | OpenAI-compatible base URL (`FastFlowLM` `:52625` default) |
+| `api_key` | `AXON_API_KEY` | `None` (`#[serde(skip)]`) | Optional Bearer token; never serialized |
+| `model` | `AXON_MODEL` / `-m, --model` | `"dory2-loopdraft:4b"` | Active model ID or built-in preset alias |
+| `tool_preset` | `AXON_PRESET` / `-P, --preset` | `"minimal"` | Session-immutable `"minimal"` \| `"coding"` \| `"research"` \| `"colony"` |
+| `with_prefrontal` | `AXON_WITH_PREFRONTAL` / `--with-prefrontal` | `false` | Adds 1-verb `garden_query` tool hitting `prefrontald` (`127.0.0.1:7320`) |
+| `reasoning_effort` | `AXON_REASONING_EFFORT` / `-e, --effort` | `"none"` | `"none"` \| `"low"` \| `"medium"` \| `"high"` |
+| `approval_mode` | `AXON_APPROVAL_MODE` / `-a, --approval` | `"auto_safe"` | `"ask"` \| `"auto_safe"` \| `"yolo"` |
+| `workspace_root` | `AXON_WORKSPACE` / `-C, --workspace` | current working directory | Canonicalized root confining file & shell tools |
+| `cerebro_mcp_bin` | `AXON_CEREBRO_BIN` | `"~/.local/bin/cerebro-mcp"` | `cerebro-mcp --profile=slm` binary |
+| `hadron_mcp_bin` | `AXON_HADRON_BIN` / `--hadron-bin` | `"~/.local/bin/hadron-mcp"` | `hadron-mcp --profile=slm` binary |
+| `occipital_mcp_bin` | `AXON_OCCIPITAL_BIN` / `--occipital-bin` | `"~/.local/bin/occipital-mcp"` | `occipital-mcp --profile=slm` binary (spawned with `OCCIPITAL_AUTO_DISTILL=off`) |
+| `soft_compact_tokens` | `AXON_COMPACT_TOKENS` / `--compact-tokens` | `14336` | Soft prompt-token ceiling triggering CPU-anchored KV auto-compaction (`0` = disabled) |
+| `keep_recent_turns` | `AXON_KEEP_RECENT_TURNS` | `2` | Intact recent `user -> assistant -> tool` blocks kept after compaction |
+| `session_log_dir` | `AXON_SESSION_DIR` / `--no-session-log` | `"~/.local/share/axon/sessions"` | JSONL session persistence & Wave-3 harvester directory |
 
-### Built-in SLM Presets (`/model` & top-bar switcher)
+---
 
-| Alias | `model` | `endpoint_url` | Hardware Target |
+## 3. Session-Immutable Colony Tool Presets (`D2`, `D10`)
+
+To preserve `FastFlowLM` `flm_prefix_cache` across every turn, sidecars spawn once at `AgentSession::boot` in canonical order (`workspace -> cerebro -> hadron -> occipital -> optional prefrontal`) and `tools` is never mutated mid-session:
+
+| Preset | Active Components | Tool Count | Prefix Ceiling |
 |---|---|---|---|
-| `dory-npu` (default) | `dory2-loopdraft:4b` | `http://127.0.0.1:52625/v1` | AMD XDNA 2 NPU (`DFlash-2` hybrid speculative) |
-| `bolt-npu` | `nemotron3.5-bolt-dflash:e4b` | `http://127.0.0.1:52625/v1` | AMD XDNA 2 NPU (`DFlash` E4B) |
-| `bonsai-npu` | `bonsai:8b` | `http://127.0.0.1:52625/v1` | AMD XDNA 2 NPU (1-bit / compact 8B) |
-| `router-npu` | `dory-npu` | `http://127.0.0.1:8888/v1` | `ApexRouter-RS` NPU route |
-| `router-vulkan` | `dory` | `http://127.0.0.1:8888/v1` | `ApexRouter-RS` Radeon 840M Vulkan `llama.cpp` |
+| `minimal` (default) | `4` workspace + `cerebro` (`cerebro_ask`, `cerebro_save`, `cerebro_act`) | `7` | `<= 800` tok |
+| `coding` | `minimal` + `hadron` (`hadron_dispatch`, `hadron_watch`, `hadron_steer`) | `10` | `<= 1,020` tok |
+| `research` | `minimal` + `occipital` (`web_search`, `web_read`) | `9` | `<= 960` tok |
+| `colony` | `minimal` + `hadron` + `occipital` (+ opt `--with-prefrontal` `garden_query`) | `12` (`13`) | `<= 1,150` tok (`12`-tool) |
+
+### Generic Two-Phase `confirm_id` Confirmation (`D5`, `D10`)
+Whenever any `--profile=slm` MCP sidecar returns `pending_confirmation: { confirm_id, preview_summary }` (`cerebro_act`, `hadron_dispatch(apply=true)`, or `hadron_steer(amend|force_extract|pivot)`):
+1. `axon-core` emits `SessionEvent::ApprovalRequired` and blocks on `ApprovalBroker`.
+2. On `Approve` / `ApproveAndAutoSafe`, `merge_confirm_id_into_args(&original_args, &confirm_id)` clones the full original tool arguments, injects `"confirm": true` and `"confirm_id": "<id>"`, and re-invokes `mcp.call_tool(name, &confirmed_args, ...)`.
+3. On `Deny`, `cerebro_act` receives `{ "instruction": "cancel" }` to clear its server slot, and the tool call returns `"guarded <name> cancelled by user"`.
 
 ---
 
-## 3. Prefix-Cache-Stable System Prompt & 7-Tool Budget (`D2`)
+## 4. `12k–16k` CPU-Anchored KV Auto-Compaction (`axon_core::session::plan_cpu_compaction`, `D10`)
 
-To maximize `FastFlowLM` `flm_prefix_cache` hits across every turn:
-- **Zero volatile tokens** (no wall-clock timestamps or turn counters) appear in the system message or tool definitions.
-- Tool schemas are serialized in a fixed canonical order (`read_file`, `write_file`, `edit_file`, `bash`, `cerebro_ask`, `cerebro_save`, `cerebro_act`).
-
-### System Prompt (~135 tokens)
-```text
-You are Axon, a fast local coding & systems assistant running on edge hardware.
-Workspace root: <WORKSPACE_ROOT>
-Rules:
-1. Be concise, accurate, and direct. Prefer inspecting real files/state over guessing.
-2. Use `read_file`, `edit_file`, `write_file`, and `bash` for local workspace tasks (relative paths resolve inside workspace root).
-3. Use `cerebro_ask` to recall cross-session project context/memories, `cerebro_save` to persist durable facts/notes, and `cerebro_act` only for explicit memory actions.
-4. Make targeted tool calls; stop calling tools as soon as you can answer clearly.
-```
-
-### The 7 Tool Schemas (~510 tokens combined)
-
-| Tool | Source | Parameters | Output Cap & Safety |
-|---|---|---|---|
-| `read_file` | Built-in | `path: string (req)`, `start_line?: int`, `end_line?: int` | Workspace-confined; `1-indexed` numbered lines; max `250` lines / `12,288` bytes |
-| `write_file` | Built-in | `path: string (req)`, `content: string (req)` | Workspace-confined; creates parent dirs; gated in `Ask` mode (auto-allowed inside workspace in `AutoSafe` for new files, prompts on overwrite in `Ask`) |
-| `edit_file` | Built-in | `path: string (req)`, `target: string (req)`, `replacement: string (req)` | Workspace-confined; exact unique-or-all match replacement; gated in `Ask` mode |
-| `bash` | Built-in | `cmd: string (req)`, `cwd?: string` | Workspace-confined `cwd`; `30s` timeout; `8,192`-byte head+tail cap; `AutoSafe` auto-runs pure read-only single commands (`ls`, `pwd`, `cat`, `head`, `tail`, `wc`, `rg`, `grep`, `find` without `-exec`/`-delete`, `git status/diff/log/branch`, `cargo check/test/clippy --version`) and gates everything with pipes/redirections/mutations |
-| `cerebro_ask` | `cerebro-mcp` | `question: string (req)`, `detail?: "concise"\|"extractive"\|"structured"` | Auto-allowed; `session_id` + `agent_id` auto-injected by `axon-core` |
-| `cerebro_save` | `cerebro-mcp` | `note: string (req)`, `hint?: string` | Auto-allowed; `session_id` + `agent_id` auto-injected |
-| `cerebro_act` | `cerebro-mcp` | `instruction: string (req)`, `confirm?: bool`, `confirm_id?: string` | Dry-run executes first (`confirm=false`); if `cerebro-mcp` returns a `confirm_id` preview, `axon-core` raises `ApprovalRequired` and re-invokes with `confirm=true, confirm_id=<hex>` only on user approval! |
+Splicing early turns out of `messages` keeps `messages[0]` (`system`) + `tools` cached in `flm_prefix_cache`, **but invalidates causal KV positions for all surviving messages after the splice**. To prevent multi-minute NPU re-prefills or prefix-cache eviction:
+1. Before each new user turn (when `active_prompt_token_estimate() >= soft_compact_tokens`, default `14,336`) or on `/compact` / `POST /api/compact`, `plan_cpu_compaction` groups `messages[1..]` into atomic `user`-rooted turn blocks so `assistant(tool_calls)` and `role == "tool"` messages are **never** split mid-pair.
+2. Older blocks (plus any prior `[SESSION MEMORY ANCHOR]` lines) are summarized deterministically **CPU-side** (zero `:52625` LLM calls) and saved via `cerebro_save(hint="episodic session_compaction")` to mint `[#anchor_id]` (fallback `loc<5hex>` when `cerebro` is offline).
+3. Historical `role == "tool"` payloads in the `keep_recent_turns` (`2`) surviving blocks are head+tail trimmed if needed so the post-anchor tail stays `<= ~1,800` tokens (`< 20 s` delta re-prefill on `:52625`).
 
 ---
 
-## 4. Reasoning-Effort Coupled Sampling (`D3`)
+## 5. JSONL Session Transcripts, `--resume` & Wave-3 Harvester (`axon_core::harvest`, `D10`)
 
-```rust
-pub enum ReasoningEffort { None, Low, Medium, High }
-```
-
-| `ReasoningEffort` | Wire `reasoning_effort` | Default `temperature` | Default `top_p` | `presence_penalty` | Default `max_tokens` | Default `max_think_chars` | Rationale |
-|---|---|---|---|---|---|---|---|
-| `None` | `"none"` | `0.2` | `0.95` | `0.15` | `8192` | `0` (off) | Fast `22–66 tok/s` tool calls & full single-file gens without greedy `<div>` repetition loops |
-| `Low` | `"low"` | `0.6` | `0.95` | `0.15` | `12288` | `1400` (~350t) | Concise `<think>` capped before 4B verification spirals + full output headroom |
-| `Medium` | `"medium"` | `0.6` | `0.95` | `0.15` | `16384` | `2600` (~650t) | Balanced `<think>` + large file headroom |
-| `High` | `"high"` | `0.6` | `0.95` | `0.15` | `24576` | `5200` (~1300t) | Deep multi-constraint reasoning headroom on 64K ctx |
+Each session writes tagged newline-delimited JSON records (`record = "header" | "compaction" | "turn"`) to `~/.local/share/axon/sessions/<session_id>.jsonl`:
+- `header`: `session_id`, `created_at_unix_ms`, `tool_preset`, `with_prefrontal`, `model`, `endpoint_url`, `workspace_root`, `sidecars`, `tool_names`, `tools_sha256` (pure-Rust FIPS-180-4 SHA-256 over `system_prompt + "\n" + tools_json`), `estimated_prefix_tokens`.
+- `compaction`: `timestamp_unix_ms`, `anchor_id`, `evicted_turns`, `before_est_tokens`, `after_est_tokens`, `digest`.
+- `turn`: `turn_index`, `user_prompt`, `compaction_anchor_id`, `steps` (`reasoning`, `think_circuit_broken`, `assistant_content`, `raw_tool_calls`, `tool_results` with `recovered_from_error_call_id` + `approval`, `telemetry`), `turn_error`.
+- `axon --resume <session_id|latest>` restores `header.tool_preset` (unless `--preset` was explicitly passed), replays compactions + turns into `messages` and `transcript`, and appends subsequent turns to the same JSONL log.
 
 ---
 
-## 5. Upstream Chat Completions SSE & Telemetry Wire (`axon_core::llm`)
-
-### Request (`POST {endpoint_url}/chat/completions`)
-```json
-{
-  "model": "dory2-loopdraft:4b",
-  "messages": [...],
-  "tools": [...],
-  "temperature": 0.0,
-  "top_p": 1.0,
-  "max_tokens": 2048,
-  "reasoning_effort": "none",
-  "stream": true,
-  "stream_options": { "include_usage": true }
-}
-```
-*(If an endpoint rejects `stream_options`, `axon-core` transparently retries without `stream_options` or supports non-streaming JSON responses.)*
-
-### Streaming, `<think>` Spiral Circuit-Breaker & Fallback Parsing
-1. **Reasoning extraction & disarm-on-output:** Accumulates `choices[0].delta.reasoning_content` (or `reasoning` / `thinking`), AND detects inline `<think>...</think>` blocks inside `delta.content` when talking to `llama.cpp` / generic backends that don't split `reasoning_content`. Permanently disarms the `max_think_chars` circuit-breaker for the active request the instant `</think>`, post-think visible `content`, or `delta.tool_calls` arrives.
-2. **Two-phase `<think>` spiral circuit-breaker (`D3`):** While armed (`max_think_chars > 0`), if accumulated `<think>` bytes reach `max_think_chars`, `LlmClient::stream_chat` drops the Phase-1 HTTP socket (`FastFlowLM` `is_cancelled()`), snaps reasoning safely via `floor_char_boundary` to the last newline/clause boundary, emits `[↯ think circuit-breaker: concluding analysis]`, and issues Phase 2 with a trailing `assistant` message (`"<think>\n{snapped}\nConcluding analysis: emit the concise response or tool call now.\n</think>\n"`, `tool_calls: None`), `"continue_final_message": true`, and `"temperature": 0.2`. If a strict non-`flm`/vLLM endpoint rejects `"continue_final_message": true` with HTTP `400`/`422`, `axon-core` retries once on the original `messages` with `"reasoning_effort": "none"` while suppressing duplicate `Think` deltas, and sets `TurnTelemetry::think_circuit_broken = true`.
-3. **Tool-call extraction:** Accumulates OpenAI streamed `delta.tool_calls` fragments by `index` (`id`, `function.name`, `function.arguments`). If `tool_calls` is empty at `[DONE]` / `finish_reason`, runs a pure-fn fallback parser for Qwen/Hermes-style `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks inside assistant text so slightly noisy 4B completions still execute tools cleanly.
-4. **NPU Telemetry (`TurnTelemetry`):**
-   - Extracts `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total_tokens`.
-   - Extracts `FastFlowLM` extensions when present:
-     - `decoding_speed_tps: Option<f64>` (falls back to `completion_tokens / decode_elapsed_s`)
-     - `prefill_speed_tps: Option<f64>` (falls back to `prompt_tokens / ttft_s`)
-     - `ttft_ms: u64` (`prefill_duration_ttft * 1000.0` or measured client TTFT)
-     - `wall_ms: u64`
-     - `kv_occupancy_pct: Option<f64>` (`kv_token_occupancy_rate_percentage`)
-     - `prefix_cache_hit: Option<bool>` (true when `flm_prefix_cache` reports cached tokens / hit status)
-
----
-
-## 6. Session State Machine & Approval Lifecycle (`axon_core::session`)
-
-```text
-Idle ──(submit_user_message)──► StreamingLlm
-  ▲                                  │
-  │                    ┌─────────────┴──────────────┐
-  │               (no tool_calls)             (tool_calls)
-  │                    │                            ▼
-  └──── TurnDone ◄─────┘                     EvaluatingTools
-                                                    │
-                                      ┌─────────────┴─────────────┐
-                                (auto-allowed)             (needs approval /
-                                      │                    cerebro_act confirm_id)
-                                      ▼                           ▼
-                               ExecutingTool ◄──(Approve)── WaitingApproval
-                                      │                           │
-                                      └─────────►(Deny: returns   │
-                                                  denied tool msg)┘
-                                      │
-                         (append tool results; step < max_tool_steps)
-                                      ▼
-                                StreamingLlm
-```
-
-### Emitted `SessionEvent` Stream (shared by TUI, Web SSE, and `axon run`)
-- `TurnStarted { user_message: String }`
-- `ThinkDelta { text: String }`
-- `TextDelta { text: String }`
-- `ToolCallRequested { call_id: String, name: String, arguments_json: String }`
-- `ApprovalRequired { approval_id: String, call_id: String, tool_name: String, summary: String, confirm_id: Option<String> }`
-- `ToolCallCompleted { call_id: String, name: String, output_preview: String, is_error: bool, duration_ms: u64 }`
-- `TurnTelemetry(TurnTelemetry)`
-- `TurnCompleted { steps: usize }`
-- `Error { message: String }`
-
----
-
-## 7. `axon serve` HTTP + SSE Contract (`axum 0.8`, `127.0.0.1:7380`)
-
-All path params follow `axum 0.8` `/{param}` syntax (though v1 uses flat JSON body routes):
+## 6. `axon serve` HTTP + SSE Contract (`axum 0.8`, `127.0.0.1:7380`)
 
 | Method & Route | Request Body | Response |
 |---|---|---|
 | `GET /` | — | `text/html; charset=utf-8` (`ui/index.html`) |
-| `GET /api/state` | — | `{ version, config_summary, presets, cerebro_status, messages, last_telemetry, pending_approval }` |
-| `POST /api/chat` | `{ "message": "..." }` | `text/event-stream` emitting JSON-encoded `SessionEvent` frames (`event: axon\ndata: {...}\n\n`) |
-| `POST /api/approve` | `{ "approval_id": "...", "approved": true }` | `{ "ok": true }` (unblocks `WaitingApproval` channel inside active `/api/chat` stream) |
-| `POST /api/config` | `{ "model"?, "endpoint_url"?, "preset"?, "reasoning_effort"?, "approval_mode"? }` | Updated `GET /api/state` JSON |
-| `POST /api/clear` | `{}` | Clears conversation history (`flm_prefix_cache` system+tools prefix remains intact!) |
-
----
-
-## 8. Environment & Honest Degrades
-
-- **`cerebro-mcp` binary missing or exits at boot:** `Axon-RS` logs the exact stderr/spawn failure, sets `cerebro_status = Offline { reason }`, exposes only the 4 workspace tools to the SLM, and displays `cerebro:off` in the TUI/Web telemetry bar — never crashes or fakes memory recall.
-- **LLM endpoint unreachable (`:52625` / `:8888` down):** Emits `SessionEvent::Error` with exact URL + connection error and leaves conversation history intact so the user can `/endpoint` or `/model` switch immediately.
-- **Runaway tool loop (`steps == max_tool_steps`):** Injects a final tool-disabled synthesis turn or emits an explicit `max_tool_steps (12) reached` notice rather than spinning forever.
+| `GET /api/state` | — | `SessionSnapshot` (`tool_preset`, `sidecars`, `sidecar_badge`, `tools_sha256`, `compaction_count`, `transcript`, `last_telemetry`, `pending_approval`) |
+| `POST /api/chat` | `{ "message": "..." }` | `text/event-stream` (`SessionEvent` frames including `context_compacted`) |
+| `POST /api/approve` | `{ "approval_id": "...", "decision": "approve" }` | `{ "ok": true }` |
+| `POST /api/config` | `{ "model"?, "endpoint_url"?, "preset"?, "reasoning_effort"?, "max_think_chars"?, "approval_mode"? }` | Updated `SessionSnapshot` |
+| `POST /api/compact` | `{}` | `{ "anchor_id": "...", "state": SessionSnapshot }` |
+| `POST /api/clear` | `{}` | Clears conversation history (`flm_prefix_cache` prefix stays intact) |

@@ -239,6 +239,10 @@ impl LlmClient {
         Self { http }
     }
 
+    pub fn http_client(&self) -> &Client {
+        &self.http
+    }
+
     /// Execute one streaming `/v1/chat/completions` turn, invoking `on_delta` live as tokens arrive.
     ///
     /// When `sampling.max_think_chars > 0` and unclosed `<think>` reasoning exceeds the ceiling before

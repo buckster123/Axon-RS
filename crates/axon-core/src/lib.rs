@@ -1,10 +1,11 @@
-//! `axon-core` — Pure-Rust agentic engine for 4B-8B NPU/edge reasoning models.
+//! `axon-core` — Pure-Rust Colony harness core for 4B-8B NPU/edge reasoning models.
 //!
-//! Pairs a tight ~650-token 7-tool prompt budget (`read_file`, `write_file`, `edit_file`,
-//! `bash` + `cerebro-mcp --profile=slm` 3-verb memory) with SLM-coupled reasoning
-//! sampling and live NPU telemetry extraction.
+//! Pairs session-immutable SLM tool presets (`minimal` <= 800 tok, `coding`, `research`,
+//! `colony` <= 1,150 tok across `cerebro-mcp`, `hadron-mcp`, and `occipital-mcp` `--profile=slm`)
+//! with `12k–16k` CPU-anchored KV auto-compaction, JSONL trajectory harvesting, and live NPU telemetry.
 
 pub mod config;
+pub mod harvest;
 pub mod llm;
 pub mod mcp;
 pub mod sampling;
@@ -13,15 +14,26 @@ pub mod tools;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub use config::{ApprovalMode, AxonConfig, BUILTIN_PRESETS, ModelPreset};
+pub use config::{
+    ApprovalMode, AxonConfig, BUILTIN_PRESETS, McpConfig, McpServerOverride, ModelPreset,
+    ToolPreset,
+};
+pub use harvest::{
+    ApprovalHarvestRecord, CompactionRecord, SessionHarvester, SessionHeaderRecord,
+    SessionLogRecord, StepHarvestRecord, ToolCallHarvestRecord, TurnHarvestRecord,
+    compute_prefix_sha256, sha256_hex,
+};
 pub use llm::{
     AssistantTurnOutput, ChatMessage, ChatRequest, LlmClient, StreamDelta, ToolCallSpec,
     TurnTelemetry, snap_think_to_clause_boundary,
 };
-pub use mcp::{CerebroMcpClient, CerebroStatus, GuardedConfirmChallenge};
+pub use mcp::{
+    CerebroMcpClient, CerebroStatus, GuardedConfirmChallenge, McpServerSpec, McpStdioClient,
+    SidecarHealth, format_sidecar_badge,
+};
 pub use sampling::{ReasoningEffort, SamplingParams};
 pub use session::{
-    AgentSession, ApprovalBroker, ApprovalDecision, PendingApprovalView, SessionEvent,
-    SessionSnapshot, TranscriptItem,
+    ActiveCapabilities, AgentSession, ApprovalBroker, ApprovalDecision, CpuCompactionPlan,
+    PendingApprovalView, SessionEvent, SessionSnapshot, TranscriptItem,
 };
 pub use tools::{FunctionSchema, SafetyVerdict, ToolExecResult, ToolSchema};

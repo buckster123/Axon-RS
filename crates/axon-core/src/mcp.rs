@@ -1,15 +1,18 @@
-//! Pure-Rust async stdio JSON-RPC 2.0 MCP client for `cerebro-mcp --profile=slm` (`CHARTER.md` `D4`).
+//! Pure-Rust async stdio JSON-RPC 2.0 MCP client for Colony `--profile=slm` siblings
+//! (`cerebro-mcp`, `hadron-mcp`, `occipital-mcp` — `CHARTER.md` `D4`, `D10`).
 //!
 //! Invariants (`docs/gotchas.md`):
 //! - Child `stdout` is strictly newline-delimited JSON-RPC (`"2024-11-05"`).
 //! - Child `stderr` is drained continuously into a bounded diagnostic ring so verbose tracing
 //!   never fills the OS pipe buffer and deadlocks the MCP child.
-//! - `session_id` and `agent_id` are stripped from the 3 tool schemas shown to the 4B SLM
-//!   (saving ~80 prompt tokens) and auto-stamped on every `tools/call`.
+//! - `session_id` and `agent_id` are stripped from tool schemas shown to the 4B SLM and
+//!   auto-stamped on `cerebro_*` `tools/call` frames.
+//! - RPC timeout is `75s` so bounded long-poll verbs (`hadron_watch(wait_secs <= 60)`) never
+//!   race the client timeout.
 
 use std::{
     collections::VecDeque,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -31,10 +34,32 @@ use tokio::{
 use crate::tools::{FunctionSchema, ToolExecResult, ToolSchema};
 
 const MCP_INIT_TIMEOUT: Duration = Duration::from_secs(20);
-const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(45);
+const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(75);
 const STDERR_RING_CAP: usize = 32;
 
-/// Live connection state of the `cerebro-mcp --profile=slm` sidecar.
+/// Spawn specification for a single `--profile=slm` MCP stdio sidecar.
+#[derive(Debug, Clone)]
+pub struct McpServerSpec {
+    pub name: String,
+    pub bin: PathBuf,
+    pub args: Vec<String>,
+    pub envs: Vec<(String, String)>,
+    pub stamp_identity: bool,
+}
+
+impl McpServerSpec {
+    pub fn slm_default(name: impl Into<String>, bin: PathBuf, stamp_identity: bool) -> Self {
+        Self {
+            name: name.into(),
+            bin,
+            args: vec!["--profile=slm".to_string()],
+            envs: Vec::new(),
+            stamp_identity,
+        }
+    }
+}
+
+/// Live connection state of an MCP `--profile=slm` sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum CerebroStatus {
@@ -56,16 +81,85 @@ impl CerebroStatus {
             Self::Offline { .. } => "offline".to_string(),
         }
     }
+
+    pub const fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
 }
 
-/// Detected server-side `cerebro_act` dry-run `confirm_id` challenge (`D5`).
+/// Named health entry for each configured Colony sidecar (`cerebro`, `hadron`, `occipital`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SidecarHealth {
+    pub name: String,
+    pub status: CerebroStatus,
+}
+
+/// Render a single-cell terminal/Web badge summarizing active MCP sidecars.
+///
+/// Preserves `"3-verb OK"` in default `minimal` mode while summarizing multi-sibling presets
+/// concisely (e.g. `"c:3v h:3v o:2v OK"`).
+pub fn format_sidecar_badge(sidecars: &[SidecarHealth], with_prefrontal: bool) -> String {
+    let active: Vec<&SidecarHealth> = sidecars
+        .iter()
+        .filter(|s| !matches!(s.status, CerebroStatus::Disabled))
+        .collect();
+
+    if active.len() <= 1 && !with_prefrontal {
+        if let Some(only) = active.first()
+            && only.name == "cerebro"
+        {
+            return only.status.badge();
+        }
+        if active.is_empty() {
+            return "off".to_string();
+        }
+    }
+
+    let mut parts = Vec::with_capacity(active.len() + 1);
+    let mut any_connected = false;
+    let mut all_connected = true;
+    for sc in active {
+        let short = match sc.name.as_str() {
+            "cerebro" => "c",
+            "hadron" => "h",
+            "occipital" => "o",
+            other => &other[..other.len().min(2)],
+        };
+        match sc.status {
+            CerebroStatus::Connected { ref tools, .. } => {
+                any_connected = true;
+                parts.push(format!("{short}:{}v", tools.len()));
+            }
+            CerebroStatus::Offline { .. } => {
+                all_connected = false;
+                parts.push(format!("{short}:err"));
+            }
+            CerebroStatus::Disabled => {}
+        }
+    }
+    if with_prefrontal {
+        any_connected = true;
+        parts.push("pf:1v".to_string());
+    }
+    if parts.is_empty() {
+        return "off".to_string();
+    }
+    if any_connected && all_connected {
+        format!("{} OK", parts.join(" "))
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// Detected server-side dry-run `confirm_id` challenge (`D5` — shared by `cerebro_act`,
+/// `hadron_dispatch(apply=true)`, and `hadron_steer`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardedConfirmChallenge {
     pub confirm_id: String,
     pub preview_summary: String,
 }
 
-/// Parsed outcome of a `cerebro_*` MCP tool invocation.
+/// Parsed outcome of an MCP tool invocation.
 #[derive(Debug, Clone)]
 pub struct McpCallOutcome {
     pub result: ToolExecResult,
@@ -78,8 +172,10 @@ struct StdioTransport {
     stdout: BufReader<ChildStdout>,
 }
 
-/// Async client bound to a single `cerebro-mcp --profile=slm` child process.
-pub struct CerebroMcpClient {
+/// Async JSON-RPC 2.0 client bound to a single `--profile=slm` MCP stdio child process.
+pub struct McpStdioClient {
+    server_name: String,
+    stamp_identity: bool,
     transport: AsyncMutex<StdioTransport>,
     next_id: AtomicU64,
     schemas: Vec<ToolSchema>,
@@ -87,21 +183,41 @@ pub struct CerebroMcpClient {
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
-impl CerebroMcpClient {
+/// Backward-compatible alias for `v1` callers.
+pub type CerebroMcpClient = McpStdioClient;
+
+impl McpStdioClient {
     /// Spawn `cerebro_bin --profile=slm` and perform JSON-RPC `initialize` + `tools/list`.
     pub async fn connect(cerebro_bin: &Path, cerebro_data_dir: Option<&Path>) -> Result<Self> {
-        let mut cmd = Command::new(cerebro_bin);
-        cmd.arg("--profile=slm")
+        let mut spec = McpServerSpec::slm_default("cerebro", cerebro_bin.to_path_buf(), true);
+        if let Some(dir) = cerebro_data_dir {
+            spec.envs.push((
+                "CEREBRO_DATA_DIR".to_string(),
+                dir.to_string_lossy().into_owned(),
+            ));
+        }
+        Self::connect_spec(&spec).await
+    }
+
+    /// Spawn an arbitrary Colony `--profile=slm` MCP sidecar from `spec`.
+    pub async fn connect_spec(spec: &McpServerSpec) -> Result<Self> {
+        let mut cmd = Command::new(&spec.bin);
+        cmd.args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(dir) = cerebro_data_dir {
-            cmd.env("CEREBRO_DATA_DIR", dir);
+        for (k, v) in &spec.envs {
+            cmd.env(k, v);
         }
 
         let mut child = cmd.spawn().with_context(|| {
-            format!("failed to spawn '{} --profile=slm'", cerebro_bin.display())
+            format!(
+                "failed to spawn '{}' ({} {})",
+                spec.name,
+                spec.bin.display(),
+                spec.args.join(" ")
+            )
         })?;
 
         let stdin = child.stdin.take().context("missing MCP child stdin")?;
@@ -123,6 +239,8 @@ impl CerebroMcpClient {
         });
 
         let client = Self {
+            server_name: spec.name.clone(),
+            stamp_identity: spec.stamp_identity,
             transport: AsyncMutex::new(StdioTransport {
                 _child: child,
                 stdin,
@@ -153,7 +271,13 @@ impl CerebroMcpClient {
             ),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("MCP initialize timed out ({})", self.recent_stderr()))??;
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{} MCP initialize timed out ({})",
+                self.server_name,
+                self.recent_stderr()
+            )
+        })??;
 
         self.server_version = init_resp
             .pointer("/serverInfo/version")
@@ -166,12 +290,14 @@ impl CerebroMcpClient {
 
         let list_resp = timeout(MCP_INIT_TIMEOUT, self.rpc_request("tools/list", json!({})))
             .await
-            .map_err(|_| anyhow::anyhow!("MCP tools/list timed out"))??;
+            .map_err(|_| anyhow::anyhow!("{} MCP tools/list timed out", self.server_name))??;
 
         let raw_tools = list_resp
             .get("tools")
             .and_then(Value::as_array)
-            .context("MCP tools/list missing 'tools' array")?;
+            .with_context(|| {
+                format!("{} MCP tools/list missing 'tools' array", self.server_name)
+            })?;
 
         self.schemas = raw_tools
             .iter()
@@ -179,9 +305,13 @@ impl CerebroMcpClient {
             .collect();
 
         if self.schemas.is_empty() {
-            bail!("cerebro-mcp --profile=slm advertised 0 tools");
+            bail!("{} --profile=slm advertised 0 tools", self.server_name);
         }
         Ok(self)
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server_name
     }
 
     pub fn tool_schemas(&self) -> &[ToolSchema] {
@@ -203,8 +333,7 @@ impl CerebroMcpClient {
         self.schemas.iter().any(|s| s.function.name == name)
     }
 
-    /// Invoke one of the 3 SLM verbs (`cerebro_ask`, `cerebro_save`, `cerebro_act`),
-    /// auto-stamping `session_id` and `agent_id`.
+    /// Invoke an MCP verb, auto-stamping `session_id` and `agent_id` when `stamp_identity` is active.
     pub async fn call_tool(
         &self,
         name: &str,
@@ -217,7 +346,9 @@ impl CerebroMcpClient {
         if !args.is_object() {
             args = json!({});
         }
-        if let Some(obj) = args.as_object_mut() {
+        if self.stamp_identity
+            && let Some(obj) = args.as_object_mut()
+        {
             obj.insert(
                 "session_id".to_string(),
                 Value::String(session_id.to_string()),
@@ -241,7 +372,11 @@ impl CerebroMcpClient {
         match rpc {
             Err(_) => McpCallOutcome {
                 result: ToolExecResult {
-                    content: format!("error: MCP call '{name}' timed out after 45s"),
+                    content: format!(
+                        "error: {} MCP call '{name}' timed out after {}s",
+                        self.server_name,
+                        MCP_CALL_TIMEOUT.as_secs()
+                    ),
                     is_error: true,
                     duration_ms,
                 },
@@ -249,7 +384,10 @@ impl CerebroMcpClient {
             },
             Ok(Err(err)) => McpCallOutcome {
                 result: ToolExecResult {
-                    content: format!("error: MCP call '{name}' failed: {err:#}"),
+                    content: format!(
+                        "error: {} MCP call '{name}' failed: {err:#}",
+                        self.server_name
+                    ),
                     is_error: true,
                     duration_ms,
                 },
@@ -292,7 +430,8 @@ impl CerebroMcpClient {
             let n = guard.stdout.read_line(&mut buf).await?;
             if n == 0 {
                 bail!(
-                    "cerebro-mcp closed stdout unexpectedly ({})",
+                    "{} closed stdout unexpectedly ({})",
+                    self.server_name,
                     self.recent_stderr()
                 );
             }
@@ -300,10 +439,13 @@ impl CerebroMcpClient {
             if trimmed.is_empty() {
                 continue;
             }
-            let frame: Value = serde_json::from_str(trimmed)
-                .with_context(|| format!("invalid JSON-RPC frame from cerebro-mcp: {trimmed}"))?;
+            let frame: Value = serde_json::from_str(trimmed).with_context(|| {
+                format!(
+                    "invalid JSON-RPC frame from {}: {trimmed}",
+                    self.server_name
+                )
+            })?;
 
-            // Skip server notifications if any
             if frame.get("id").is_none() {
                 continue;
             }
@@ -311,7 +453,7 @@ impl CerebroMcpClient {
                 continue;
             }
             if let Some(err) = frame.get("error") {
-                bail!("JSON-RPC error from cerebro-mcp: {err}");
+                bail!("JSON-RPC error from {}: {err}", self.server_name);
             }
             return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
         }
@@ -328,21 +470,27 @@ impl CerebroMcpClient {
 }
 
 /// Convert an MCP `tools/list` entry into a token-lean OpenAI `ToolSchema`,
-/// stripping `session_id` and `agent_id` (which `axon-core` stamps automatically).
+/// stripping `session_id`, `agent_id`, and redundant self-named property descriptions
+/// so even the full 12-tool `colony` surface stays `<= 1,150` tokens (`D2`, `D10`).
 pub fn compact_mcp_tool_for_slm(raw: &Value) -> Option<ToolSchema> {
     let name = raw.get("name")?.as_str()?.to_string();
     let raw_desc = raw.get("description").and_then(Value::as_str).unwrap_or("");
     let description = match name.as_str() {
         "cerebro_ask" => {
-            "Search or recall YOUR persistent cross-session memory (recent memories, sessions, facts, todos, stats). Call whenever asked what you remember.".to_string()
+            "Search/recall YOUR persistent memory (recent memories, sessions, facts, todos). Call when asked what you remember.".to_string()
         }
         "cerebro_save" => {
-            "Save a durable memory, fact, preference, or 'todo: ...' intention in persistent memory.".to_string()
+            "Save a durable memory, fact, preference, or 'todo: ...' intention.".to_string()
         }
-        "cerebro_act" => {
-            "Run explicit memory actions (link, episode, resolve, dream).".to_string()
+        "cerebro_act" => "Run memory actions (link, episode, resolve, dream).".to_string(),
+        "hadron_dispatch" => {
+            "Dispatch background multi-file coding/test job to Hadron (returns run_id).".to_string()
         }
-        _ => crate::tools::preview_one_line(raw_desc, 110),
+        "hadron_watch" => "Wait for Hadron run progress and return compact status.".to_string(),
+        "hadron_steer" => "Abort, steer, or dream-consolidate a Hadron run.".to_string(),
+        "web_search" => "Search web (cache-first, polite live fallback).".to_string(),
+        "web_read" => "Read URL, 'link:N', 'search:N', or 'recall:<q>' as Markdown.".to_string(),
+        _ => crate::tools::preview_one_line(raw_desc, 96),
     };
     let mut schema = raw
         .get("inputSchema")
@@ -352,7 +500,6 @@ pub fn compact_mcp_tool_for_slm(raw: &Value) -> Option<ToolSchema> {
     if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         props.remove("session_id");
         props.remove("agent_id");
-        // Strip redundant verbose property descriptions on self-named SLM slots (`D2` <= 800-tok budget)
         for key in [
             "question",
             "note",
@@ -360,6 +507,21 @@ pub fn compact_mcp_tool_for_slm(raw: &Value) -> Option<ToolSchema> {
             "confirm",
             "confirm_id",
             "steps",
+            "goal",
+            "workspace",
+            "packages",
+            "reaction",
+            "apply",
+            "harvest",
+            "run_id",
+            "wait_secs",
+            "detail",
+            "action",
+            "query",
+            "limit",
+            "target",
+            "offset",
+            "max_chars",
         ] {
             if let Some(prop_obj) = props.get_mut(key).and_then(Value::as_object_mut) {
                 prop_obj.remove("description");
@@ -385,8 +547,8 @@ pub fn compact_mcp_tool_for_slm(raw: &Value) -> Option<ToolSchema> {
     })
 }
 
-/// Parse an MCP `tools/call` result, distilling `CerebroCortex` `RelayResponse` JSON into
-/// compact context-friendly text for the 4B SLM and extracting any `confirm_id` challenge!
+/// Parse an MCP `tools/call` result, distilling Colony SLM `answer` envelopes into
+/// compact context-friendly text for the 4B SLM and extracting any `confirm_id` challenge.
 pub fn parse_mcp_call_payload(payload: &Value, duration_ms: u64) -> McpCallOutcome {
     let is_error = payload
         .get("isError")
@@ -414,7 +576,7 @@ pub fn parse_mcp_call_payload(payload: &Value, duration_ms: u64) -> McpCallOutco
                     .get("preview_summary")
                     .and_then(Value::as_str)
                     .or_else(|| relay_json.get("answer").and_then(Value::as_str))
-                    .unwrap_or("Guarded CerebroCortex action requires confirmation")
+                    .unwrap_or("Guarded MCP action requires confirmation")
                     .to_string();
                 Some(GuardedConfirmChallenge {
                     confirm_id: cid,
@@ -507,6 +669,45 @@ mod tests {
         assert!(!props.contains_key("session_id"));
         assert!(!props.contains_key("agent_id"));
         assert_eq!(compact.function.parameters["required"], json!(["question"]));
+    }
+
+    #[test]
+    fn sidecar_badge_preserves_v1_minimal_and_formats_colony_compactly() {
+        let minimal = vec![SidecarHealth {
+            name: "cerebro".to_string(),
+            status: CerebroStatus::Connected {
+                tools: vec![
+                    "cerebro_ask".to_string(),
+                    "cerebro_save".to_string(),
+                    "cerebro_act".to_string(),
+                ],
+                server_version: "1.4.0".to_string(),
+            },
+        }];
+        assert_eq!(format_sidecar_badge(&minimal, false), "3-verb OK");
+
+        let colony = vec![
+            minimal[0].clone(),
+            SidecarHealth {
+                name: "hadron".to_string(),
+                status: CerebroStatus::Connected {
+                    tools: vec![
+                        "hadron_dispatch".to_string(),
+                        "hadron_watch".to_string(),
+                        "hadron_steer".to_string(),
+                    ],
+                    server_version: "1.4.0".to_string(),
+                },
+            },
+            SidecarHealth {
+                name: "occipital".to_string(),
+                status: CerebroStatus::Connected {
+                    tools: vec!["web_search".to_string(), "web_read".to_string()],
+                    server_version: "0.1.0".to_string(),
+                },
+            },
+        ];
+        assert_eq!(format_sidecar_badge(&colony, false), "c:3v h:3v o:2v OK");
     }
 
     #[test]
