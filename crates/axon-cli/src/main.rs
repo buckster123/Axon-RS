@@ -69,6 +69,14 @@ struct Cli {
     #[arg(long, global = true)]
     temp: Option<f32>,
 
+    /// Override sampling `repetition_penalty` (default `1.04`; `1.0` disables).
+    #[arg(long, alias = "rep-penalty", global = true)]
+    repetition_penalty: Option<f32>,
+
+    /// Override sampling `presence_penalty` (default `0.10`).
+    #[arg(long, global = true)]
+    presence_penalty: Option<f32>,
+
     /// Workspace root directory confining file & shell tools.
     #[arg(short = 'C', long, global = true)]
     workspace: Option<PathBuf>,
@@ -171,6 +179,12 @@ async fn main() -> Result<()> {
     }
     if let Some(t) = cli.temp {
         cfg.temperature_override = Some(t.clamp(0.0, 2.0));
+    }
+    if let Some(rp) = cli.repetition_penalty {
+        cfg.repetition_penalty_override = Some(rp.clamp(0.5, 2.5));
+    }
+    if let Some(pp) = cli.presence_penalty {
+        cfg.presence_penalty_override = Some(pp.clamp(-2.0, 2.0));
     }
     if let Some(ws) = cli.workspace {
         cfg.workspace_root = ws;
@@ -393,8 +407,13 @@ async fn run_oneshot_cli(session: &mut AgentSession, prompt: &str) -> Result<()>
                     } else {
                         ""
                     };
+                    let rep_cap = if telemetry.repetition_circuit_broken {
+                        " · rep_cap=TRIPPED"
+                    } else {
+                        ""
+                    };
                     eprintln!(
-                        "\x1b[2m  [npu: prompt={} tok ({pp}) · gen={} tok ({tg}) · ttft={}ms · cache={cache}{think_cap}]\x1b[0m",
+                        "\x1b[2m  [npu: prompt={} tok ({pp}) · gen={} tok ({tg}) · ttft={}ms · cache={cache}{think_cap}{rep_cap}]\x1b[0m",
                         telemetry.prompt_tokens, telemetry.completion_tokens, telemetry.ttft_ms
                     );
                 }

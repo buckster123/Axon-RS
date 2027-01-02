@@ -225,6 +225,8 @@ pub struct AxonConfig {
     pub session_log_dir: Option<PathBuf>,
     pub temperature_override: Option<f32>,
     pub top_p_override: Option<f32>,
+    pub presence_penalty_override: Option<f32>,
+    pub repetition_penalty_override: Option<f32>,
     pub max_tokens_override: Option<u32>,
     /// Optional `<think>` character ceiling override (`Some(0)` = unlimited, `None` = effort default).
     pub max_think_chars_override: Option<usize>,
@@ -258,6 +260,8 @@ impl Default for AxonConfig {
             session_log_dir: default_session_log_dir(),
             temperature_override: None,
             top_p_override: None,
+            presence_penalty_override: None,
+            repetition_penalty_override: None,
             max_tokens_override: None,
             max_think_chars_override: None,
         }
@@ -429,6 +433,28 @@ impl AxonConfig {
         {
             self.temperature_override = Some(t);
         }
+        if let Ok(v) = env::var("AXON_PRESENCE_PENALTY")
+            && !v.trim().is_empty()
+        {
+            if v.trim().eq_ignore_ascii_case("auto") {
+                self.presence_penalty_override = None;
+            } else if let Ok(p) = v.trim().parse::<f32>()
+                && (-2.0..=2.0).contains(&p)
+            {
+                self.presence_penalty_override = Some(p);
+            }
+        }
+        if let Ok(v) = env::var("AXON_REPETITION_PENALTY")
+            && !v.trim().is_empty()
+        {
+            if v.trim().eq_ignore_ascii_case("auto") {
+                self.repetition_penalty_override = None;
+            } else if let Ok(r) = v.trim().parse::<f32>()
+                && (0.5..=2.5).contains(&r)
+            {
+                self.repetition_penalty_override = Some(r);
+            }
+        }
         if let Ok(v) = env::var("AXON_MAX_THINK_CHARS")
             && !v.trim().is_empty()
         {
@@ -472,6 +498,8 @@ impl AxonConfig {
             self.top_p_override,
             self.max_tokens_override,
         )
+        .with_presence_penalty_override(self.presence_penalty_override)
+        .with_repetition_penalty_override(self.repetition_penalty_override)
         .with_max_think_chars_override(self.max_think_chars_override)
     }
 
@@ -579,6 +607,9 @@ mod tests {
         assert!(cfg.is_mcp_server_enabled("cerebro"));
         assert!(!cfg.is_mcp_server_enabled("hadron"));
         assert!(!cfg.is_mcp_server_enabled("occipital"));
+        let sp = cfg.sampling_params();
+        assert!((sp.presence_penalty - 0.10).abs() < 1e-6);
+        assert!((sp.repetition_penalty - 1.04).abs() < 1e-6);
 
         cfg.api_key = Some("sk-secret-must-never-serialize".to_string());
         let serialized = toml::to_string(&cfg).expect("serializes");

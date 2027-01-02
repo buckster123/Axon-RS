@@ -1044,10 +1044,13 @@ impl AgentSession {
             });
 
             let hit_length_cap = turn.finish_reason.as_deref() == Some("length");
+            let hit_repetition_breaker = turn.finish_reason.as_deref()
+                == Some("repetition_breaker")
+                || turn.telemetry.repetition_circuit_broken;
 
-            // Circuit-breaker A: model hit `max_tokens` inside an unclosed `<tool_call>` XML block
-            // so the upstream server emitted 0 `tool_calls` and left raw `<tool_call>...` in content.
-            if hit_length_cap
+            // Circuit-breaker A: model hit `max_tokens` or `repetition_breaker` inside an unclosed
+            // `<tool_call>` XML block so the upstream server emitted 0 `tool_calls` and left raw `<tool_call>...` in content.
+            if (hit_length_cap || hit_repetition_breaker)
                 && turn.tool_calls.is_empty()
                 && turn.content.contains("<tool_call>")
                 && step < max_steps
@@ -1059,10 +1062,23 @@ impl AgentSession {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let warn = format!(
-                    "Tool call hit max_tokens ({}) mid-payload — prompting model to write a compact base file + edit_file.",
-                    sampling.max_tokens
-                );
+                let (warn, sys_guidance) = if hit_repetition_breaker {
+                    (
+                        "Tool call tripped repetition circuit-breaker mid-payload — prompting model to re-issue concisely.".to_string(),
+                        "[system notice: your previous <tool_call> entered a degenerate repetition loop and was aborted before </tool_call>. Re-issue a concise, non-repeating tool call.]".to_string(),
+                    )
+                } else {
+                    (
+                        format!(
+                            "Tool call hit max_tokens ({}) mid-payload — prompting model to write a compact base file + edit_file.",
+                            sampling.max_tokens
+                        ),
+                        format!(
+                            "[system notice: your previous <tool_call> exceeded max_tokens ({}) and was cut off before </tool_call>. Re-issue a leaner write_file (<220 lines) first, then add extra sections via edit_file.]",
+                            sampling.max_tokens
+                        ),
+                    )
+                };
                 self.transcript.push(TranscriptItem::Notice {
                     text: warn,
                     is_error: false,
@@ -1072,14 +1088,12 @@ impl AgentSession {
                     Some(turn.reasoning.clone()),
                     Vec::new(),
                 ));
-                self.messages.push(ChatMessage::user(format!(
-                    "[system notice: your previous <tool_call> exceeded max_tokens ({}) and was cut off before </tool_call>. Re-issue a leaner write_file (<220 lines) first, then add extra sections via edit_file.]",
-                    sampling.max_tokens
-                )));
+                self.messages.push(ChatMessage::user(sys_guidance));
                 harvested_steps.push(StepHarvestRecord {
                     step_index: step,
                     reasoning: turn.reasoning,
                     think_circuit_broken: turn.telemetry.think_circuit_broken,
+                    repetition_circuit_broken: turn.telemetry.repetition_circuit_broken,
                     assistant_content: visible_prefix,
                     finish_reason: turn.finish_reason,
                     raw_tool_calls: Vec::new(),
@@ -1126,6 +1140,7 @@ impl AgentSession {
                     step_index: step,
                     reasoning: turn.reasoning,
                     think_circuit_broken: turn.telemetry.think_circuit_broken,
+                    repetition_circuit_broken: turn.telemetry.repetition_circuit_broken,
                     assistant_content: turn.content,
                     finish_reason: turn.finish_reason,
                     raw_tool_calls: Vec::new(),
@@ -1149,7 +1164,13 @@ impl AgentSession {
 
             for tc in &turn.tool_calls {
                 let (exec, approval_rec) = self
-                    .dispatch_tool_call(tc, hit_length_cap, sampling.max_tokens, &events)
+                    .dispatch_tool_call(
+                        tc,
+                        hit_length_cap,
+                        hit_repetition_breaker,
+                        sampling.max_tokens,
+                        &events,
+                    )
                     .await;
                 let preview = preview_one_line(&exec.content, 160);
 
@@ -1193,6 +1214,7 @@ impl AgentSession {
                 step_index: step,
                 reasoning: turn.reasoning,
                 think_circuit_broken: turn.telemetry.think_circuit_broken,
+                repetition_circuit_broken: turn.telemetry.repetition_circuit_broken,
                 assistant_content: turn.content,
                 finish_reason: turn.finish_reason,
                 raw_tool_calls: turn.tool_calls,
@@ -1246,6 +1268,7 @@ impl AgentSession {
         &mut self,
         tc: &ToolCallSpec,
         hit_length_cap: bool,
+        hit_repetition_breaker: bool,
         max_tokens: u32,
         events: &mpsc::UnboundedSender<SessionEvent>,
     ) -> (ToolExecResult, Option<ApprovalHarvestRecord>) {
@@ -1264,7 +1287,11 @@ impl AgentSession {
                     name: name.to_string(),
                     arguments_json: tc.function.arguments.clone(),
                 });
-                let guidance = if hit_length_cap {
+                let guidance = if hit_repetition_breaker {
+                    format!(
+                        "error: tool call '{name}' tripped the repetition circuit-breaker and aborted mid-JSON ({err}). Re-issue '{name}' concisely without repeating lines or blocks."
+                    )
+                } else if hit_length_cap {
                     format!(
                         "error: tool call '{name}' hit max_tokens ({max_tokens}) and truncated mid-JSON ({err}). Do NOT repeat the same oversized payload: write a leaner base file (<220 lines) with write_file first, then expand sections via edit_file."
                     )
@@ -1820,6 +1847,7 @@ mod tests {
                     step_index: 1,
                     reasoning: String::new(),
                     think_circuit_broken: false,
+                    repetition_circuit_broken: false,
                     assistant_content: answer,
                     finish_reason: Some("stop".to_string()),
                     raw_tool_calls: Vec::new(),

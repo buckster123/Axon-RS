@@ -25,7 +25,8 @@ pub use harvest::{
 };
 pub use llm::{
     AssistantTurnOutput, ChatMessage, ChatRequest, LlmClient, StreamDelta, ToolCallSpec,
-    TurnTelemetry, snap_think_to_clause_boundary,
+    TurnTelemetry, has_degenerate_repetition, snap_think_to_clause_boundary,
+    trim_degenerate_repetition,
 };
 pub use mcp::{
     CerebroMcpClient, CerebroStatus, GuardedConfirmChallenge, McpServerSpec, McpStdioClient,

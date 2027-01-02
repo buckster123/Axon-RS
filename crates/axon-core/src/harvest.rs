@@ -79,6 +79,8 @@ pub struct StepHarvestRecord {
     pub reasoning: String,
     #[serde(default)]
     pub think_circuit_broken: bool,
+    #[serde(default)]
+    pub repetition_circuit_broken: bool,
     pub assistant_content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
@@ -459,6 +461,7 @@ mod tests {
                 step_index: 1,
                 reasoning: String::new(),
                 think_circuit_broken: false,
+                repetition_circuit_broken: false,
                 assistant_content: String::new(),
                 finish_reason: Some("tool_calls".to_string()),
                 raw_tool_calls: Vec::new(),
@@ -478,6 +481,7 @@ mod tests {
                 step_index: 2,
                 reasoning: String::new(),
                 think_circuit_broken: false,
+                repetition_circuit_broken: false,
                 assistant_content: "Found lib.rs".to_string(),
                 finish_reason: Some("stop".to_string()),
                 raw_tool_calls: Vec::new(),
@@ -546,6 +550,7 @@ mod tests {
                 step_index: 1,
                 reasoning: String::new(),
                 think_circuit_broken: false,
+                repetition_circuit_broken: false,
                 assistant_content: String::new(),
                 finish_reason: Some("tool_calls".to_string()),
                 raw_tool_calls: Vec::new(),
@@ -561,6 +566,7 @@ mod tests {
                 step_index: 2,
                 reasoning: String::new(),
                 think_circuit_broken: false,
+                repetition_circuit_broken: false,
                 assistant_content: String::new(),
                 finish_reason: Some("tool_calls".to_string()),
                 raw_tool_calls: Vec::new(),
@@ -574,6 +580,7 @@ mod tests {
                 step_index: 3,
                 reasoning: String::new(),
                 think_circuit_broken: false,
+                repetition_circuit_broken: false,
                 assistant_content: "Done".to_string(),
                 finish_reason: Some("stop".to_string()),
                 raw_tool_calls: Vec::new(),
